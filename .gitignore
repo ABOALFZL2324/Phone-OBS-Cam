@@ -1,0 +1,17 @@
+# Build artifacts
+obs-plugin/build/
+obs-plugin/deps/
+android-app/.gradle/
+android-app/build/
+android-app/app/build/
+android-app/.idea/
+android-app/local.properties
+*.iml
+
+# Logs & temp
+*.log
+*.tmp
+*.user
+*.suo
+.DS_Store
+Thumbs.db

@@ -1,0 +1,345 @@
+package com.phoneobscam.app
+
+import android.annotation.SuppressLint
+import android.content.Context
+import android.hardware.camera2.CameraCaptureSession
+import android.hardware.camera2.CameraCharacteristics
+import android.hardware.camera2.CameraDevice
+import android.hardware.camera2.CameraManager
+import android.hardware.camera2.CaptureRequest
+import android.media.AudioFormat
+import android.media.AudioRecord
+import android.media.MediaCodec
+import android.media.MediaCodecInfo
+import android.media.MediaFormat
+import android.media.MediaRecorder
+import android.os.Handler
+import android.os.HandlerThread
+import android.util.Range
+import android.view.Surface
+import android.view.SurfaceHolder
+import android.view.SurfaceView
+import java.util.concurrent.atomic.AtomicBoolean
+
+class HardwareCamStreamer(
+    private val context: Context,
+    private val previewSurfaceView: SurfaceView,
+    private val streamClient: ObsStreamClient,
+    private val onStateUpdated: () -> Unit
+) {
+    private val cameraManager = context.getSystemService(Context.CAMERA_SERVICE) as CameraManager
+    private var bgThread: HandlerThread? = null
+    private var bgHandler: Handler? = null
+
+    private var cameraDevice: CameraDevice? = null
+    private var captureSession: CameraCaptureSession? = null
+    private var previewBuilder: CaptureRequest.Builder? = null
+
+    private var encoder: MediaCodec? = null
+    private var encoderSurface: Surface? = null
+    private val encoding = AtomicBoolean(false)
+
+    private var audioRecord: AudioRecord? = null
+    private val recordingAudio = AtomicBoolean(false)
+
+    private var spsPps: ByteArray? = null
+    private var previewSurfaceReady = false
+
+    var facingBack: Boolean = true
+        private set
+    var resolution: String = "1080p"
+        private set
+    var fps: Int = 30
+        private set
+    var torchEnabled: Boolean = false
+        private set
+    var micEnabled: Boolean = true
+        private set
+
+    val videoWidth: Int
+        get() = when (resolution) {
+            "480p" -> 854
+            "720p" -> 1280
+            else -> 1920
+        }
+
+    val videoHeight: Int
+        get() = when (resolution) {
+            "480p" -> 480
+            "720p" -> 720
+            else -> 1080
+        }
+
+    fun start() {
+        bgThread = HandlerThread("Cam2BgThread").apply { start() }
+        bgHandler = Handler(bgThread!!.looper)
+
+        previewSurfaceView.holder.addCallback(object : SurfaceHolder.Callback {
+            override fun surfaceCreated(holder: SurfaceHolder) {
+                previewSurfaceReady = true
+                openCameraAndEncoder()
+            }
+            override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {}
+            override fun surfaceDestroyed(holder: SurfaceHolder) {
+                previewSurfaceReady = false
+                closeCameraAndEncoder()
+            }
+        })
+
+        if (previewSurfaceView.holder.surface.isValid) {
+            previewSurfaceReady = true
+            openCameraAndEncoder()
+        }
+
+        startAudioCapture()
+    }
+
+    private fun findCameraId(): String? {
+        val targetFacing = if (facingBack) {
+            CameraCharacteristics.LENS_FACING_BACK
+        } else {
+            CameraCharacteristics.LENS_FACING_FRONT
+        }
+        for (id in cameraManager.cameraIdList) {
+            val chars = cameraManager.getCameraCharacteristics(id)
+            if (chars.get(CameraCharacteristics.LENS_FACING) == targetFacing) {
+                return id
+            }
+        }
+        return cameraManager.cameraIdList.firstOrNull()
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun openCameraAndEncoder() {
+        if (!previewSurfaceReady) return
+        closeCameraAndEncoder()
+
+        setupEncoder()
+        val camId = findCameraId() ?: return
+
+        try {
+            cameraManager.openCamera(camId, object : CameraDevice.StateCallback() {
+                override fun onOpened(camera: CameraDevice) {
+                    cameraDevice = camera
+                    createCaptureSession()
+                }
+                override fun onDisconnected(camera: CameraDevice) {
+                    camera.close()
+                    cameraDevice = null
+                }
+                override fun onError(camera: CameraDevice, error: Int) {
+                    camera.close()
+                    cameraDevice = null
+                }
+            }, bgHandler)
+        } catch (e: Exception) {
+            e.printStackTrace()
+        }
+    }
+
+    private fun setupEncoder() {
+        val format = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, videoWidth, videoHeight).apply {
+            setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
+            setInteger(MediaFormat.KEY_BIT_RATE, if (resolution == "1080p") 5_000_000 else 3_000_000)
+            setInteger(MediaFormat.KEY_FRAME_RATE, fps)
+            setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
+        }
+
+        val codec = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
+        codec.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+        encoderSurface = codec.createInputSurface()
+        codec.start()
+        encoder = codec
+        encoding.set(true)
+
+        Thread {
+            val info = MediaCodec.BufferInfo()
+            while (encoding.get()) {
+                val c = encoder ?: break
+                val outIdx = try {
+                    c.dequeueOutputBuffer(info, 10_000)
+                } catch (_: Exception) {
+                    break
+                }
+                if (outIdx >= 0) {
+                    val buf = c.getOutputBuffer(outIdx)
+                    if (buf != null && info.size > 0) {
+                        buf.position(info.offset)
+                        buf.limit(info.offset + info.size)
+                        val bytes = ByteArray(info.size)
+                        buf.get(bytes)
+
+                        if ((info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) != 0) {
+                            spsPps = bytes
+                        } else if ((info.flags and MediaCodec.BUFFER_FLAG_KEY_FRAME) != 0 && spsPps != null) {
+                            val combined = ByteArray(spsPps!!.size + bytes.size)
+                            System.arraycopy(spsPps!!, 0, combined, 0, spsPps!!.size)
+                            System.arraycopy(bytes, 0, combined, spsPps!!.size, bytes.size)
+                            streamClient.sendVideoFrame(info.presentationTimeUs, combined)
+                        } else {
+                            streamClient.sendVideoFrame(info.presentationTimeUs, bytes)
+                        }
+                    }
+                    try {
+                        c.releaseOutputBuffer(outIdx, false)
+                    } catch (_: Exception) {
+                    }
+                }
+            }
+        }.start()
+    }
+
+    @Suppress("DEPRECATION")
+    private fun createCaptureSession() {
+        val cam = cameraDevice ?: return
+        val encSurf = encoderSurface ?: return
+        val prevSurf = previewSurfaceView.holder.surface
+        if (!prevSurf.isValid) return
+
+        try {
+            val builder = cam.createCaptureRequest(CameraDevice.TEMPLATE_RECORD).apply {
+                addTarget(prevSurf)
+                addTarget(encSurf)
+                set(CaptureRequest.CONTROL_MODE, CaptureRequest.CONTROL_MODE_AUTO)
+                set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO)
+                set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, Range(fps, fps))
+                if (facingBack && torchEnabled) {
+                    set(CaptureRequest.FLASH_MODE, CaptureRequest.FLASH_MODE_TORCH)
+                }
+            }
+            previewBuilder = builder
+
+            cam.createCaptureSession(listOf(prevSurf, encSurf), object : CameraCaptureSession.StateCallback() {
+                override fun onConfigured(session: CameraCaptureSession) {
+                    captureSession = session
+                    try {
+                        session.setRepeatingRequest(builder.build(), null, bgHandler)
+                    } catch (_: Exception) {
+                    }
+                }
+                override fun onConfigureFailed(session: CameraCaptureSession) {}
+            }, bgHandler)
+        } catch (e: Exception) {
+            e.printStackTrace()
+        }
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun startAudioCapture() {
+        val sampleRate = 48000
+        val minBuf = AudioRecord.getMinBufferSize(
+            sampleRate,
+            AudioFormat.CHANNEL_IN_MONO,
+            AudioFormat.ENCODING_PCM_16BIT
+        )
+        val bufSize = (minBuf * 2).coerceAtLeast(3840)
+
+        try {
+            val rec = AudioRecord(
+                MediaRecorder.AudioSource.MIC,
+                sampleRate,
+                AudioFormat.CHANNEL_IN_MONO,
+                AudioFormat.ENCODING_PCM_16BIT,
+                bufSize
+            )
+            if (rec.state != AudioRecord.STATE_INITIALIZED) return
+            rec.startRecording()
+            audioRecord = rec
+            recordingAudio.set(true)
+
+            Thread {
+                val pcmBuf = ByteArray(1920) // 20ms at 48kHz mono 16-bit
+                while (recordingAudio.get()) {
+                    val read = rec.read(pcmBuf, 0, pcmBuf.size)
+                    if (read > 0 && micEnabled) {
+                        streamClient.sendAudioFrame(System.nanoTime() / 1000L, pcmBuf, read)
+                    }
+                }
+            }.start()
+        } catch (e: Exception) {
+            e.printStackTrace()
+        }
+    }
+
+    fun switchCamera() {
+        facingBack = !facingBack
+        if (!facingBack) torchEnabled = false
+        openCameraAndEncoder()
+        onStateUpdated()
+    }
+
+    fun setResolution(newRes: String) {
+        if (newRes != "480p" && newRes != "720p" && newRes != "1080p") return
+        if (resolution == newRes) return
+        resolution = newRes
+        openCameraAndEncoder()
+        onStateUpdated()
+    }
+
+    fun setFps(newFps: Int) {
+        val clamped = when {
+            newFps <= 24 -> 24
+            newFps <= 30 -> 30
+            else -> 60
+        }
+        if (fps == clamped) return
+        fps = clamped
+        openCameraAndEncoder()
+        onStateUpdated()
+    }
+
+    fun toggleTorch() {
+        if (!facingBack) return
+        torchEnabled = !torchEnabled
+        val builder = previewBuilder ?: return
+        val session = captureSession ?: return
+        try {
+            builder.set(
+                CaptureRequest.FLASH_MODE,
+                if (torchEnabled) CaptureRequest.FLASH_MODE_TORCH else CaptureRequest.FLASH_MODE_OFF
+            )
+            session.setRepeatingRequest(builder.build(), null, bgHandler)
+        } catch (_: Exception) {
+        }
+        onStateUpdated()
+    }
+
+    fun toggleMic() {
+        micEnabled = !micEnabled
+        onStateUpdated()
+    }
+
+    fun triggerAutoFocus() {
+        val builder = previewBuilder ?: return
+        val session = captureSession ?: return
+        try {
+            builder.set(CaptureRequest.CONTROL_AF_TRIGGER, CaptureRequest.CONTROL_AF_TRIGGER_START)
+            session.capture(builder.build(), null, bgHandler)
+            builder.set(CaptureRequest.CONTROL_AF_TRIGGER, CaptureRequest.CONTROL_AF_TRIGGER_IDLE)
+            session.setRepeatingRequest(builder.build(), null, bgHandler)
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun closeCameraAndEncoder() {
+        encoding.set(false)
+        try { captureSession?.close() } catch (_: Exception) {}
+        captureSession = null
+        try { cameraDevice?.close() } catch (_: Exception) {}
+        cameraDevice = null
+        try { encoder?.stop(); encoder?.release() } catch (_: Exception) {}
+        encoder = null
+        try { encoderSurface?.release() } catch (_: Exception) {}
+        encoderSurface = null
+        spsPps = null
+    }
+
+    fun release() {
+        recordingAudio.set(false)
+        try { audioRecord?.stop(); audioRecord?.release() } catch (_: Exception) {}
+        audioRecord = null
+        closeCameraAndEncoder()
+        bgThread?.quitSafely()
+        bgThread = null
+    }
+}

@@ -1,0 +1,72 @@
+#pragma once
+
+#include <obs-module.h>
+#include <cstdint>
+#include <string>
+#include <vector>
+#include <memory>
+#include <mutex>
+#include <atomic>
+#include <thread>
+#include <unordered_map>
+
+struct PhoneSummary {
+    std::string id;
+    std::string name;
+    uint32_t width = 0;
+    uint32_t height = 0;
+    uint32_t fps = 0;
+    bool connected = false;
+};
+
+struct PhoneSubscription {
+    obs_source_t* source = nullptr;
+    std::string targetPhoneId; // empty or "auto" = first connected phone
+    bool mirror = false;
+};
+
+class PhoneHub {
+public:
+    static PhoneHub& Instance();
+
+    void Start();
+    void Stop();
+
+    void RegisterSource(obs_source_t* source, const std::string& targetPhoneId, bool mirror);
+    void UpdateSource(obs_source_t* source, const std::string& targetPhoneId, bool mirror);
+    void UnregisterSource(obs_source_t* source);
+
+    std::vector<PhoneSummary> GetConnectedPhones();
+    bool SendControlCommand(const std::string& targetPhoneId, const std::string& jsonPayload);
+
+private:
+    PhoneHub() = default;
+    ~PhoneHub() = default;
+
+    struct ClientSession;
+
+    void TcpAcceptLoop();
+    void UdpBroadcastLoop();
+    void HttpServerLoop();
+    void HandleClient(uintptr_t sock);
+    void HandleHttpClient(uintptr_t sock);
+
+    void DispatchVideoFrame(const std::string& phoneId, uint32_t width, uint32_t height, uint32_t stride,
+                            const uint8_t* yPlane, const uint8_t* uvPlane, uint64_t timestampNs);
+    void DispatchAudioFrame(const std::string& phoneId, const uint8_t* pcmData, size_t pcmBytes, uint64_t timestampNs);
+
+    std::string ResolveTargetPhoneIdLocked(const std::string& requestedId) const;
+    std::string GetPrimaryLocalIp();
+
+    std::atomic<bool> running_{ false };
+    uintptr_t listenSock_ = ~uintptr_t(0);
+    uintptr_t httpSock_ = ~uintptr_t(0);
+
+    std::thread acceptThread_;
+    std::thread udpThread_;
+    std::thread httpThread_;
+
+    std::mutex mutex_;
+    std::unordered_map<std::string, std::shared_ptr<ClientSession>> clients_;
+    std::vector<PhoneSubscription> subscriptions_;
+};
