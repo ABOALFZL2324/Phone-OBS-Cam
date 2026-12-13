@@ -7,6 +7,7 @@
 #include <windows.h>
 
 #include <media-io/video-io.h>
+#include <util/platform.h>
 #include <chrono>
 #include <cstring>
 #include <sstream>
@@ -88,8 +89,7 @@ uint32_t ExtractJsonUint(const std::string& json, const std::string& key, uint32
 }
 
 uint64_t NowNs() {
-    auto now = std::chrono::steady_clock::now().time_since_epoch();
-    return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(now).count());
+    return os_gettime_ns();
 }
 } // namespace
 
@@ -545,32 +545,135 @@ void PhoneHub::HandleHttpClient(uintptr_t rawSock) {
         body = ok ? "{\"ok\":true}" : "{\"ok\":false}";
     } else {
         std::string ip = GetPrimaryLocalIp();
-        body =
-            "<!DOCTYPE html><html lang='fa' dir='rtl'><head><meta charset='UTF-8'>"
-            "<title>Phone OBS Cam - پنل کنترل</title>"
-            "<style>body{font-family:Tahoma,sans-serif;background:#0b1120;color:#f8fafc;padding:24px;max-width:960px;margin:0 auto}"
-            ".card{background:#111827;border:1px solid #1f2937;border-radius:14px;padding:18px;margin-bottom:16px}"
-            "button{background:#2563eb;color:#fff;border:0;padding:8px 14px;border-radius:8px;cursor:pointer;margin:4px}"
-            "code{background:#020617;padding:4px 8px;border-radius:6px;color:#6ee7b7;direction:ltr;display:inline-block}</style></head><body>"
-            "<h2>📷 پنل مرکزی پلاگین Phone OBS Cam</h2>"
-            "<div class='card'>آدرس اتصال مستقیم در شبکه محلی: <code>" + ip + ":8766</code><br><br>"
-            "گوشی‌های متصل در شبکه محلی به صورت خودکار این کامپیوتر را پیدا می‌کنند.</div>"
-            "<div id='list'>در حال بارگذاری...</div>"
-            "<script>"
-            "async function cmd(phoneId, action, value){await fetch('/api/control',{method:'POST',body:JSON.stringify({phoneId,action,value})});}"
-            "async function refresh(){const r=await fetch('/api/phones');const d=await r.json();"
-            "const el=document.getElementById('list');"
-            "if(!d.phones.length){el.innerHTML='<div class=card>هنوز گوشی متصل نشده است.</div>';return;}"
-            "el.innerHTML=d.phones.map(p=>`<div class=card><b>${p.name}</b> (${p.width}x${p.height})<br><br>"
-            "<button onclick=\"cmd('${p.id}','switch_camera',true)\">🔄 تغییر دوربین</button>"
-            "<button onclick=\"cmd('${p.id}','toggle_torch',true)\">🔦 فلاش</button>"
-            "<button onclick=\"cmd('${p.id}','toggle_mic',true)\">🎙️ میکروفون</button>"
-            "<button onclick=\"cmd('${p.id}','toggle_dim',true)\">🌙 تیره کردن صفحه</button>"
-            "<button onclick=\"cmd('${p.id}','set_resolution','720p')\">720p</button>"
-            "<button onclick=\"cmd('${p.id}','set_resolution','1080p')\">1080p</button>"
-            "</div>`).join('');}"
-            "refresh();setInterval(refresh,2500);"
-            "</script></body></html>";
+        body = R"HTML(<!DOCTYPE html>
+<html lang="fa" dir="rtl">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>Phone OBS Cam - پنل کنترل مرکزی</title>
+<style>
+  :root { --bg:#0b1120; --card:#111827; --border:#1f2937; --text:#f8fafc; --muted:#94a3b8; --blue:#3b82f6; --green:#10b981; }
+  * { box-sizing:border-box; margin:0; padding:0; }
+  body { font-family:Tahoma,"Segoe UI",sans-serif; background:var(--bg); color:var(--text); padding:24px; max-width:1100px; margin:0 auto; }
+  .top { display:flex; align-items:center; justify-content:space-between; flex-wrap:wrap; gap:12px; margin-bottom:20px; }
+  .top h1 { font-size:20px; display:flex; align-items:center; gap:10px; }
+  .pill { background:#1e293b; border:1px solid #334155; padding:8px 14px; border-radius:999px; font-size:13px; display:flex; align-items:center; gap:10px; }
+  .pill code { color:#6ee7b7; font-family:Consolas,monospace; direction:ltr; font-size:13px; }
+  .grid { display:grid; grid-template-columns:repeat(auto-fit, minmax(340px, 1fr)); gap:16px; }
+  .card { background:var(--card); border:1px solid var(--border); border-radius:16px; padding:18px; }
+  .card-head { display:flex; align-items:center; justify-content:space-between; margin-bottom:14px; padding-bottom:12px; border-bottom:1px solid var(--border); }
+  .phone-name { font-size:16px; font-weight:700; display:flex; align-items:center; gap:8px; }
+  .dot { width:9px; height:9px; border-radius:50%; background:var(--green); display:inline-block; }
+  .specs { font-size:12px; color:#93c5fd; background:rgba(59,130,246,0.12); padding:4px 10px; border-radius:999px; direction:ltr; }
+  .sec-label { font-size:12px; color:var(--muted); margin:10px 0 6px; }
+  .btn-row { display:grid; grid-template-columns:repeat(3,1fr); gap:8px; }
+  .btn-row-2 { display:grid; grid-template-columns:repeat(2,1fr); gap:8px; }
+  button { background:#1e293b; color:var(--text); border:1px solid #334155; padding:9px 10px; border-radius:10px; font-family:inherit; font-size:12px; cursor:pointer; transition:0.15s; }
+  button:hover { background:#334155; }
+  button.primary { background:var(--blue); border-color:var(--blue); font-weight:700; }
+  button.copy-btn { padding:5px 10px; font-size:11px; background:var(--blue); border-color:var(--blue); }
+  .empty { text-align:center; padding:42px 20px; color:var(--muted); line-height:1.9; }
+  .guide { margin-top:20px; font-size:12px; color:var(--muted); line-height:1.9; }
+  .toast { position:fixed; bottom:20px; left:20px; background:var(--green); color:#022c22; padding:10px 16px; border-radius:10px; font-weight:700; font-size:13px; opacity:0; transition:0.2s; pointer-events:none; }
+  .toast.show { opacity:1; }
+  a { color:#60a5fa; text-decoration:none; }
+</style>
+</head>
+<body>
+  <div class="top">
+    <h1>📷 پنل کنترل مرکزی Phone OBS Cam</h1>
+    <div class="pill">
+      <span>آدرس اتصال شبکه:</span>
+      <code id="addrCode">)HTML" + ip + R"HTML(:8766</code>
+      <button class="copy-btn" onclick="copyAddr()">کپی</button>
+    </div>
+  </div>
+
+  <div id="phonesGrid" class="grid">
+    <div class="card empty">در حال بررسی گوشی‌های متصل...</div>
+  </div>
+
+  <div class="card guide">
+    <strong>راهنمای سریع استفاده همزمان از چند گوشی در OBS:</strong><br/>
+    ۱. در گوشی‌ها برنامه <strong>Phone OBS Cam</strong> را باز کنید (کامپیوتر به صورت خودکار روی Wi-Fi پیدا می‌شود، یا آدرس بالا را وارد کنید).<br/>
+    ۲. در <strong>OBS Studio</strong> به تعداد گوشی‌هایتان سورس <strong>Phone OBS Cam</strong> اضافه کنید و در Properties هر سورس، گوشی مربوطه را انتخاب کنید.<br/>
+    ۳. هر گوشی کانال صدای مجزا در <strong>Audio Mixer</strong> خود OBS دارد. | سازنده: <a href="https://www.mehraani.ir" target="_blank">mehraani.ir</a>
+  </div>
+
+  <div id="toast" class="toast">انجام شد!</div>
+
+<script>
+function showToast(txt){
+  const t = document.getElementById('toast');
+  t.textContent = txt;
+  t.classList.add('show');
+  setTimeout(()=>t.classList.remove('show'), 1600);
+}
+function copyAddr(){
+  navigator.clipboard.writeText(document.getElementById('addrCode').textContent);
+  showToast('آدرس کپی شد!');
+}
+async function cmd(phoneId, action, value, label){
+  const r = await fetch('/api/control', {
+    method:'POST',
+    body: JSON.stringify({phoneId, action, value})
+  });
+  const d = await r.json();
+  showToast(d.ok ? ('ارسال شد: ' + label) : 'خطا در ارسال دستور');
+  setTimeout(refresh, 400);
+}
+async function refresh(){
+  try {
+    const r = await fetch('/api/phones');
+    const d = await r.json();
+    document.getElementById('addrCode').textContent = d.ip + ':' + d.port;
+    const grid = document.getElementById('phonesGrid');
+    if(!d.phones.length){
+      grid.innerHTML = '<div class="card empty">هنوز هیچ گوشی متصل نشده است.<br/>برنامه <strong>Phone OBS Cam</strong> را روی گوشی باز کرده و دکمه اتصال را بزنید.</div>';
+      return;
+    }
+    grid.innerHTML = d.phones.map(p => `
+      <div class="card">
+        <div class="card-head">
+          <div class="phone-name"><span class="dot"></span> ${p.name}</div>
+          <div class="specs">${p.width}x${p.height} • ${p.fps}fps</div>
+        </div>
+
+        <div class="sec-label">دوربین و نور</div>
+        <div class="btn-row">
+          <button class="primary" onclick="cmd('${p.id}','switch_camera',true,'تغییر دوربین')">🔄 جلو/عقب</button>
+          <button onclick="cmd('${p.id}','toggle_torch',true,'فلاش')">🔦 فلاش</button>
+          <button onclick="cmd('${p.id}','auto_focus',true,'فوکوس خودکار')">🎯 فوکوس</button>
+        </div>
+
+        <div class="sec-label">کیفیت تصویر</div>
+        <div class="btn-row">
+          <button onclick="cmd('${p.id}','set_resolution','480p','480p')">480p</button>
+          <button onclick="cmd('${p.id}','set_resolution','720p','720p')">720p</button>
+          <button onclick="cmd('${p.id}','set_resolution','1080p','1080p')">1080p</button>
+        </div>
+
+        <div class="sec-label">فریم‌ریت</div>
+        <div class="btn-row">
+          <button onclick="cmd('${p.id}','set_fps',24,'24 fps')">24 fps</button>
+          <button onclick="cmd('${p.id}','set_fps',30,'30 fps')">30 fps</button>
+          <button onclick="cmd('${p.id}','set_fps',60,'60 fps')">60 fps</button>
+        </div>
+
+        <div class="sec-label">صدا و صفحه گوشی</div>
+        <div class="btn-row-2">
+          <button onclick="cmd('${p.id}','toggle_mic',true,'میکروفون')">🎙️ قطع/وصل صدا</button>
+          <button onclick="cmd('${p.id}','toggle_dim',true,'تیره کردن صفحه')">🌙 تیره کردن صفحه</button>
+        </div>
+      </div>
+    `).join('');
+  } catch {}
+}
+refresh();
+setInterval(refresh, 2500);
+</script>
+</body>
+</html>)HTML";
     }
 
     std::ostringstream resp;

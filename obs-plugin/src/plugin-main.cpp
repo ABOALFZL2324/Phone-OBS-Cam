@@ -30,6 +30,7 @@ static void phone_cam_update(void* data, obs_data_t* settings) {
 static void* phone_cam_create(obs_data_t* settings, obs_source_t* source) {
     auto* ctx = new PhoneCamSource();
     ctx->source = source;
+    obs_source_set_async_unbuffered(source, true);
     PhoneHub::Instance().RegisterSource(source, "auto", false);
     phone_cam_update(ctx, settings);
     return ctx;

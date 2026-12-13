@@ -98,7 +98,16 @@ bool H264Decoder::Init() {
 
     if (FAILED(hr) || !impl_->mft) return false;
 
-    // Enable low-latency decoding if supported
+    // Enable low-latency decoding via both ICodecAPI and IMFAttributes
+    ICodecAPI* codecApi = nullptr;
+    if (SUCCEEDED(impl_->mft->QueryInterface(IID_PPV_ARGS(&codecApi))) && codecApi) {
+        VARIANT var{};
+        var.vt = VT_UI4;
+        var.ulVal = 1;
+        codecApi->SetValue(&CODECAPI_AVLowLatencyMode, &var);
+        codecApi->Release();
+    }
+
     IMFAttributes* attrs = nullptr;
     if (SUCCEEDED(impl_->mft->GetAttributes(&attrs)) && attrs) {
         attrs->SetUINT32(CODECAPI_AVLowLatencyMode, TRUE);
