@@ -36,6 +36,8 @@ target_link_libraries(phone-obs-cam PRIVATE
     mfuuid
     mf
     iphlpapi
+    gdi32
+    user32
 )
 
 set_target_properties(phone-obs-cam PROPERTIES

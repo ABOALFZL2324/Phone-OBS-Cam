@@ -175,6 +175,8 @@ PhoneHub& PhoneHub::Instance() {
 void PhoneHub::Start() {
     if (running_.exchange(true)) return;
 
+    InitStandbyFrame();
+
     WSADATA wsa{};
     WSAStartup(MAKEWORD(2, 2), &wsa);
 
@@ -216,20 +218,38 @@ void PhoneHub::Stop() {
 }
 
 void PhoneHub::RegisterSource(obs_source_t* source, const std::string& targetPhoneId, bool mirror) {
-    std::lock_guard<std::mutex> lk(mutex_);
-    subscriptions_.push_back({ source, targetPhoneId, mirror });
+    bool hasPhone = false;
+    {
+        std::lock_guard<std::mutex> lk(mutex_);
+        subscriptions_.push_back({ source, targetPhoneId, mirror });
+        hasPhone = !ResolveTargetPhoneIdLocked(targetPhoneId).empty();
+    }
+    if (!hasPhone) {
+        SendStandbyToSource(source);
+    }
 }
 
 void PhoneHub::UpdateSource(obs_source_t* source, const std::string& targetPhoneId, bool mirror) {
-    std::lock_guard<std::mutex> lk(mutex_);
-    for (auto& sub : subscriptions_) {
-        if (sub.source == source) {
-            sub.targetPhoneId = targetPhoneId;
-            sub.mirror = mirror;
-            return;
+    bool hasPhone = false;
+    {
+        std::lock_guard<std::mutex> lk(mutex_);
+        bool found = false;
+        for (auto& sub : subscriptions_) {
+            if (sub.source == source) {
+                sub.targetPhoneId = targetPhoneId;
+                sub.mirror = mirror;
+                found = true;
+                break;
+            }
         }
+        if (!found) {
+            subscriptions_.push_back({ source, targetPhoneId, mirror });
+        }
+        hasPhone = !ResolveTargetPhoneIdLocked(targetPhoneId).empty();
     }
-    subscriptions_.push_back({ source, targetPhoneId, mirror });
+    if (!hasPhone) {
+        SendStandbyToSource(source);
+    }
 }
 
 void PhoneHub::UnregisterSource(obs_source_t* source) {
@@ -299,6 +319,124 @@ std::string PhoneHub::ResolveTargetPhoneIdLocked(const std::string& requestedId)
         return clients_.begin()->first;
     }
     return "";
+}
+
+void PhoneHub::InitStandbyFrame() {
+    const int w = static_cast<int>(standbyW_);
+    const int h = static_cast<int>(standbyH_);
+
+    BITMAPINFO bmi{};
+    bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    bmi.bmiHeader.biWidth = w;
+    bmi.bmiHeader.biHeight = -h; // Top-down DIB
+    bmi.bmiHeader.biPlanes = 1;
+    bmi.bmiHeader.biBitCount = 32;
+    bmi.bmiHeader.biCompression = BI_RGB;
+
+    void* bits = nullptr;
+    HDC screenDc = GetDC(nullptr);
+    HDC memDc = CreateCompatibleDC(screenDc);
+    HBITMAP dib = CreateDIBSection(memDc, &bmi, DIB_RGB_COLORS, &bits, nullptr, 0);
+
+    if (dib && bits) {
+        HGDIOBJ oldBmp = SelectObject(memDc, dib);
+
+        // Dark studio background (#0B1120)
+        HBRUSH bgBrush = CreateSolidBrush(RGB(11, 17, 32));
+        RECT fullRect{ 0, 0, w, h };
+        FillRect(memDc, &fullRect, bgBrush);
+        DeleteObject(bgBrush);
+
+        // Centered rounded card (#131C31) with subtle border (#334155)
+        HBRUSH cardBrush = CreateSolidBrush(RGB(19, 28, 49));
+        HPEN borderPen = CreatePen(PS_SOLID, 2, RGB(51, 65, 85));
+        HGDIOBJ oldBrush = SelectObject(memDc, cardBrush);
+        HGDIOBJ oldPen = SelectObject(memDc, borderPen);
+        RoundRect(memDc, 240, 170, w - 240, h - 170, 28, 28);
+        SelectObject(memDc, oldBrush);
+        SelectObject(memDc, oldPen);
+        DeleteObject(cardBrush);
+        DeleteObject(borderPen);
+
+        // Subtle status dot (amber/slate)
+        HBRUSH dotBrush = CreateSolidBrush(RGB(245, 158, 11));
+        HPEN dotPen = CreatePen(PS_SOLID, 1, RGB(245, 158, 11));
+        oldBrush = SelectObject(memDc, dotBrush);
+        oldPen = SelectObject(memDc, dotPen);
+        Ellipse(memDc, w / 2 - 12, 225, w / 2 + 12, 249);
+        SelectObject(memDc, oldBrush);
+        SelectObject(memDc, oldPen);
+        DeleteObject(dotBrush);
+        DeleteObject(dotPen);
+
+        SetBkMode(memDc, TRANSPARENT);
+
+        HFONT titleFont = CreateFontW(46, 0, 0, 0, FW_BOLD, FALSE, FALSE, FALSE,
+            DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
+            DEFAULT_PITCH | FF_SWISS, L"Segoe UI");
+        HFONT subFont = CreateFontW(26, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
+            DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
+            DEFAULT_PITCH | FF_SWISS, L"Segoe UI");
+        HFONT brandFont = CreateFontW(20, 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE,
+            DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
+            DEFAULT_PITCH | FF_SWISS, L"Segoe UI");
+
+        HGDIOBJ oldFont = SelectObject(memDc, titleFont);
+        SetTextColor(memDc, RGB(241, 245, 249));
+        RECT r1{ 260, 275, w - 260, 340 };
+        DrawTextW(memDc, L"CAMERA STANDBY", -1, &r1, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+
+        SelectObject(memDc, subFont);
+        SetTextColor(memDc, RGB(148, 163, 184));
+        RECT r2{ 260, 345, w - 260, 400 };
+        DrawTextW(memDc, L"No Signal  —  Waiting for Camera Connection", -1, &r2, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+
+        SelectObject(memDc, brandFont);
+        SetTextColor(memDc, RGB(96, 165, 250));
+        RECT r3{ 260, 445, w - 260, 495 };
+        DrawTextW(memDc, L"Phone OBS Cam", -1, &r3, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+
+        SelectObject(memDc, oldFont);
+        DeleteObject(titleFont);
+        DeleteObject(subFont);
+        DeleteObject(brandFont);
+
+        standbyBgra_.resize(static_cast<size_t>(w) * h * 4);
+        std::memcpy(standbyBgra_.data(), bits, standbyBgra_.size());
+
+        SelectObject(memDc, oldBmp);
+        DeleteObject(dib);
+    }
+    DeleteDC(memDc);
+    ReleaseDC(nullptr, screenDc);
+}
+
+void PhoneHub::SendStandbyToSource(obs_source_t* source) {
+    if (!source || standbyBgra_.empty()) return;
+    obs_source_frame frame{};
+    frame.format = VIDEO_FORMAT_BGRX;
+    frame.width = standbyW_;
+    frame.height = standbyH_;
+    frame.data[0] = standbyBgra_.data();
+    frame.linesize[0] = standbyW_ * 4;
+    frame.timestamp = NowNs();
+    frame.full_range = true;
+    obs_source_output_video(source, &frame);
+}
+
+void PhoneHub::BroadcastStandbyForDisconnected() {
+    std::vector<obs_source_t*> disconnectedSources;
+    {
+        std::lock_guard<std::mutex> lk(mutex_);
+        for (const auto& sub : subscriptions_) {
+            if (ResolveTargetPhoneIdLocked(sub.targetPhoneId).empty()) {
+                disconnectedSources.push_back(sub.source);
+            }
+        }
+    }
+    for (obs_source_t* src : disconnectedSources) {
+        SendStandbyToSource(src);
+    }
 }
 
 void PhoneHub::DispatchVideoFrame(const std::string& phoneId, uint32_t width, uint32_t height, uint32_t stride,
@@ -536,11 +674,18 @@ void PhoneHub::HandleClient(uintptr_t rawSock) {
     closesocket(s);
 
     if (!registeredId.empty()) {
-        std::lock_guard<std::mutex> lk(mutex_);
-        auto it = clients_.find(registeredId);
-        if (it != clients_.end() && it->second == session) {
-            clients_.erase(it);
-            blog(LOG_INFO, "[phone-obs-cam] Phone disconnected: %s", session->name.c_str());
+        bool removed = false;
+        {
+            std::lock_guard<std::mutex> lk(mutex_);
+            auto it = clients_.find(registeredId);
+            if (it != clients_.end() && it->second == session) {
+                clients_.erase(it);
+                removed = true;
+                blog(LOG_INFO, "[phone-obs-cam] Phone disconnected: %s", session->name.c_str());
+            }
+        }
+        if (removed) {
+            BroadcastStandbyForDisconnected();
         }
     }
 }

@@ -64,6 +64,9 @@ private:
     void DispatchVideoFrame(const std::string& phoneId, uint32_t width, uint32_t height, uint32_t stride,
                             const uint8_t* yPlane, const uint8_t* uvPlane, uint64_t timestampNs);
     void DispatchAudioFrame(const std::string& phoneId, const uint8_t* pcmData, size_t pcmBytes, uint64_t timestampNs);
+    void InitStandbyFrame();
+    void SendStandbyToSource(obs_source_t* source);
+    void BroadcastStandbyForDisconnected();
 
     std::string ResolveTargetPhoneIdLocked(const std::string& requestedId) const;
     std::string GetPrimaryLocalIp();
@@ -79,4 +82,7 @@ private:
     std::mutex mutex_;
     std::unordered_map<std::string, std::shared_ptr<ClientSession>> clients_;
     std::vector<PhoneSubscription> subscriptions_;
+    std::vector<uint8_t> standbyBgra_;
+    uint32_t standbyW_ = 1280;
+    uint32_t standbyH_ = 720;
 };
