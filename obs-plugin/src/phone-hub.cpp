@@ -6,6 +6,7 @@
 #include <iphlpapi.h>
 #include <windows.h>
 
+#include <media-io/video-io.h>
 #include <chrono>
 #include <cstring>
 #include <sstream>
@@ -250,6 +251,10 @@ void PhoneHub::DispatchVideoFrame(const std::string& phoneId, uint32_t width, ui
     frame.linesize[1] = stride;
     frame.timestamp = timestampNs;
     frame.full_range = false;
+    video_format_get_parameters_for_format(
+        VIDEO_CS_709, VIDEO_RANGE_PARTIAL, VIDEO_FORMAT_NV12,
+        frame.color_matrix, frame.color_range_min, frame.color_range_max
+    );
 
     for (obs_source_t* src : targets) {
         obs_source_output_video(src, &frame);
@@ -321,8 +326,10 @@ void PhoneHub::HandleClient(uintptr_t rawSock) {
 
     H264Decoder decoder;
     bool decoderReady = decoder.Init();
+    blog(LOG_INFO, "[phone-obs-cam] H264Decoder Init: %s", decoderReady ? "OK" : "FAILED");
 
     std::string registeredId;
+    uint64_t decodedCount = 0;
     uint8_t header[9];
     std::vector<uint8_t> payload;
 
@@ -372,6 +379,11 @@ void PhoneHub::HandleClient(uintptr_t rawSock) {
             uint64_t obsTs = NowNs();
 
             decoder.Decode(h264Data, h264Size, tsUs, [&](const DecodedFrame& f) {
+                if (decodedCount == 0) {
+                    blog(LOG_INFO, "[phone-obs-cam] First decoded frame from %s: %ux%u (stride=%u)",
+                         registeredId.c_str(), f.width, f.height, f.stride);
+                }
+                decodedCount++;
                 session->width = f.width;
                 session->height = f.height;
                 DispatchVideoFrame(registeredId, f.width, f.height, f.stride, f.yPlane, f.uvPlane, obsTs);

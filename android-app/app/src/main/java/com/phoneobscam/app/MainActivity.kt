@@ -1,8 +1,8 @@
 package com.phoneobscam.app
 
 import android.Manifest
+import android.content.pm.ActivityInfo
 import android.content.pm.PackageManager
-import android.content.res.ColorStateList
 import android.graphics.Color
 import android.os.Build
 import android.os.Bundle
@@ -14,6 +14,9 @@ import android.widget.Toast
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
 import com.journeyapps.barcodescanner.ScanContract
 import com.journeyapps.barcodescanner.ScanOptions
 import com.phoneobscam.app.databinding.ActivityMainBinding
@@ -59,6 +62,7 @@ class MainActivity : AppCompatActivity(), ObsStreamClient.Listener {
         binding = ActivityMainBinding.inflate(layoutInflater)
         setContentView(binding.root)
 
+        requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
 
         if (!prefs.contains("phone_id")) {
@@ -102,19 +106,22 @@ class MainActivity : AppCompatActivity(), ObsStreamClient.Listener {
         }
 
         binding.btnConnect.setOnClickListener {
-            if (streamClient.isConnected()) {
-                streamClient.disconnect()
-                camStreamer.stop()
-                updateConnectionUi(false)
-            } else {
-                val hostStr = binding.etServerHost.text.toString().trim()
-                if (hostStr.isEmpty()) {
-                    val msg = if (isPersian) "آدرس IP کامپیوتر را وارد کنید" else "Enter PC IP address"
-                    Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
-                    return@setOnClickListener
-                }
-                startConnectionFlow(hostStr)
+            val hostStr = binding.etServerHost.text.toString().trim()
+            if (hostStr.isEmpty()) {
+                val msg = if (isPersian) "آدرس IP کامپیوتر را وارد کنید" else "Enter PC IP address"
+                Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
+                return@setOnClickListener
             }
+            startConnectionFlow(hostStr)
+        }
+
+        binding.btnIdleCam.setOnClickListener { camStreamer.switchCamera() }
+        binding.btnIdleRes.setOnClickListener { camStreamer.cycleResolution() }
+
+        binding.btnDisconnect.setOnClickListener {
+            streamClient.disconnect()
+            camStreamer.stop()
+            updateStreamMode(false)
         }
 
         binding.btnFlipCam.setOnClickListener { camStreamer.switchCamera() }
@@ -172,6 +179,18 @@ class MainActivity : AppCompatActivity(), ObsStreamClient.Listener {
         )
     }
 
+    private fun setFullscreen(fullscreen: Boolean) {
+        val controller = WindowCompat.getInsetsController(window, window.decorView)
+        if (fullscreen) {
+            requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE
+            controller.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+            controller.hide(WindowInsetsCompat.Type.systemBars())
+        } else {
+            requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+            controller.show(WindowInsetsCompat.Type.systemBars())
+        }
+    }
+
     private fun setDimMode(enabled: Boolean) {
         dimEnabled = enabled
         binding.dimOverlay.visibility = if (enabled) View.VISIBLE else View.GONE
@@ -186,56 +205,50 @@ class MainActivity : AppCompatActivity(), ObsStreamClient.Listener {
         if (isPersian) {
             binding.btnLang.text = "EN"
             binding.tvIdleTitle.text = "دوربین خاموش است"
-            binding.tvIdleSub.text = "تا زمان اتصال به OBS دوربین باز نمی‌شود • تصویر افقی ۱۶:۹"
+            binding.tvIdleSub.text = "پس از اتصال، صفحه به حالت تمام‌صفحه افقی (مثل دوربین گوشی) باز می‌شود"
             binding.tvLabelName.text = "نام دوربین در OBS:"
             binding.tvLabelServer.text = "آدرس کامپیوتر (IP:Port):"
-            binding.btnConnect.text = if (connected) "توقف و قطع اتصال" else "شروع و اتصال به OBS"
-            binding.btnFlipCam.text = if (camStreamer.facingBack) "🔄 عقب" else "🔄 جلو"
-            binding.btnTorch.text = if (camStreamer.torchEnabled) "🔦 روشن" else "🔦 فلاش"
-            binding.btnFocus.text = "🎯 فوکوس"
-            binding.btnMic.text = if (camStreamer.micEnabled) "🎙️ صدا: روشن" else "🔇 صدا: قطع"
-            binding.btnRes.text = "📺 ${camStreamer.resolution}"
-            binding.btnDim.text = "🌙 تیره"
+            binding.btnConnect.text = "شروع و اتصال به OBS"
+            binding.btnIdleCam.text = if (camStreamer.facingBack) "🔄 دوربین: عقب" else "🔄 دوربین: جلو"
+            binding.btnIdleRes.text = "📺 کیفیت: ${camStreamer.resolution}"
             binding.tvDimMsg.text = "حالت کم‌مصرف فعال است\nبرای روشن شدن صفحه دو بار ضربه بزنید"
-            binding.tvStatus.text = if (connected) "متصل به OBS (در حال پخش)" else "آماده اتصال"
+            binding.tvStatus.text = if (connected) "متصل به OBS" else "آماده اتصال"
         } else {
             binding.btnLang.text = "فا"
             binding.tvIdleTitle.text = "Camera is Off"
-            binding.tvIdleSub.text = "Camera opens only after connecting • 16:9 Landscape"
+            binding.tvIdleSub.text = "Opens in fullscreen landscape camera mode once connected to OBS"
             binding.tvLabelName.text = "Camera Name in OBS:"
             binding.tvLabelServer.text = "PC Address (IP:Port):"
-            binding.btnConnect.text = if (connected) "Stop & Disconnect" else "Start & Connect to OBS"
-            binding.btnFlipCam.text = if (camStreamer.facingBack) "🔄 Back" else "🔄 Front"
-            binding.btnTorch.text = if (camStreamer.torchEnabled) "🔦 ON" else "🔦 Flash"
-            binding.btnFocus.text = "🎯 Focus"
-            binding.btnMic.text = if (camStreamer.micEnabled) "🎙️ Mic: ON" else "🔇 Mic: OFF"
-            binding.btnRes.text = "📺 ${camStreamer.resolution}"
-            binding.btnDim.text = "🌙 Dim"
+            binding.btnConnect.text = "Start & Connect to OBS"
+            binding.btnIdleCam.text = if (camStreamer.facingBack) "🔄 Camera: Back" else "🔄 Camera: Front"
+            binding.btnIdleRes.text = "📺 Quality: ${camStreamer.resolution}"
             binding.tvDimMsg.text = "Power Saving Mode Active\nDouble tap anywhere to wake screen"
-            binding.tvStatus.text = if (connected) "Streaming to OBS" else "Ready to Connect"
+            binding.tvStatus.text = if (connected) "Connected to OBS" else "Ready to Connect"
         }
 
-        binding.tvSpecs.text = "${camStreamer.resolution} • ${camStreamer.fps}fps • Landscape"
+        binding.tvLiveSpecs.text = "● LIVE  ${camStreamer.resolution} • ${camStreamer.fps}fps"
+        binding.btnRes.text = camStreamer.resolution
+        binding.btnTorch.setTextColor(Color.parseColor(if (camStreamer.torchEnabled) "#FACC15" else "#FFFFFF"))
+        binding.btnMic.text = if (camStreamer.micEnabled) "🎙️" else "🔇"
         binding.btnMic.setTextColor(Color.parseColor(if (camStreamer.micEnabled) "#6EE7B7" else "#FCA5A5"))
     }
 
-    private fun updateConnectionUi(connected: Boolean) {
+    private fun updateStreamMode(streaming: Boolean) {
         binding.statusDot.setBackgroundColor(
-            Color.parseColor(if (connected) "#10B981" else "#EF4444")
+            Color.parseColor(if (streaming) "#10B981" else "#EF4444")
         )
-        binding.btnConnect.backgroundTintList = ColorStateList.valueOf(
-            Color.parseColor(if (connected) "#EF4444" else "#10B981")
-        )
-        binding.btnConnect.setTextColor(Color.parseColor(if (connected) "#FFFFFF" else "#022C22"))
-
-        binding.previewSurface.visibility = if (connected) View.VISIBLE else View.INVISIBLE
-        binding.idleCard.visibility = if (connected) View.GONE else View.VISIBLE
+        binding.idleContainer.visibility = if (streaming) View.GONE else View.VISIBLE
+        binding.streamContainer.visibility = if (streaming) View.VISIBLE else View.GONE
+        setFullscreen(streaming)
+        if (!streaming && dimEnabled) {
+            setDimMode(false)
+        }
         applyLocalizedUi()
     }
 
     override fun onConnected() {
         runOnUiThread {
-            updateConnectionUi(true)
+            updateStreamMode(true)
             camStreamer.start()
         }
     }
@@ -243,7 +256,7 @@ class MainActivity : AppCompatActivity(), ObsStreamClient.Listener {
     override fun onDisconnected(reason: String) {
         runOnUiThread {
             camStreamer.stop()
-            updateConnectionUi(false)
+            updateStreamMode(false)
         }
     }
 
