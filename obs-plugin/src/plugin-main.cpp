@@ -252,6 +252,14 @@ static obs_properties_t* phone_cam_get_properties(void* data) {
     obs_properties_add_button(extraGroup, "btn_mic", "🎙️ قطع/وصل میکروفون گوشی / Toggle Mic", on_btn_mic);
     obs_properties_add_button(extraGroup, "btn_dim", "🌙 تیره کردن صفحه گوشی / Toggle Dim Screen", on_btn_dim);
     obs_properties_add_button(extraGroup, "btn_panel", "🌐 باز کردن پنل کنترل وب / Open Web Panel", on_btn_open_panel);
+    obs_properties_add_text(
+        extraGroup,
+        "dock_guide",
+        "📌 راهنمای نوار ابزار سریع داخل OBS (Custom Dock):\n"
+        "منوی Docks > Custom Browser Docks... را باز کنید، یک نام بنویسید و آدرس زیر را وارد کنید:\n"
+        "http://127.0.0.1:8765/dock",
+        OBS_TEXT_INFO
+    );
     obs_properties_add_group(props, "grp_extra", "⚙️ صدا، صفحه و پنل وب (Audio & Controls)", OBS_GROUP_NORMAL, extraGroup);
 
     return props;
