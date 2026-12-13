@@ -54,6 +54,10 @@ cd android-app
 .\gradlew.bat assembleDebug
 ```
 
+## Author
+
+Created by [mehraani.ir](https://www.mehraani.ir)
+
 ## License
 
 Licensed under the [GNU General Public License v3.0](LICENSE).

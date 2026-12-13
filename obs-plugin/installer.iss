@@ -1,12 +1,16 @@
 #define MyAppName "Phone OBS Cam Plugin"
 #define MyAppVersion "2.0.0"
-#define MyAppPublisher "PhoneOBSCam"
+#define MyAppPublisher "mehraani.ir"
+#define MyAppURL "https://www.mehraani.ir"
 
 [Setup]
 AppId={{9A6B5C1E-4D2E-4F1A-9E88-7C3D2E1B9F01}
 AppName={#MyAppName}
 AppVersion={#MyAppVersion}
 AppPublisher={#MyAppPublisher}
+AppPublisherURL={#MyAppURL}
+AppSupportURL={#MyAppURL}
+AppUpdatesURL={#MyAppURL}
 DefaultDirName={code:GetObsDir}
 DisableProgramGroupPage=yes
 OutputDir=..\dist
