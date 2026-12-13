@@ -44,6 +44,7 @@ class HardwareCamStreamer(
 
     private var spsPps: ByteArray? = null
     private var previewSurfaceReady = false
+    private val active = AtomicBoolean(false)
 
     var facingBack: Boolean = true
         private set
@@ -70,28 +71,49 @@ class HardwareCamStreamer(
             else -> 1080
         }
 
-    fun start() {
-        bgThread = HandlerThread("Cam2BgThread").apply { start() }
-        bgHandler = Handler(bgThread!!.looper)
-
+    init {
         previewSurfaceView.holder.addCallback(object : SurfaceHolder.Callback {
             override fun surfaceCreated(holder: SurfaceHolder) {
                 previewSurfaceReady = true
-                openCameraAndEncoder()
+                holder.setFixedSize(videoWidth, videoHeight)
+                if (active.get()) {
+                    openCameraAndEncoder()
+                }
             }
+
             override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {}
+
             override fun surfaceDestroyed(holder: SurfaceHolder) {
                 previewSurfaceReady = false
                 closeCameraAndEncoder()
             }
         })
+    }
 
-        if (previewSurfaceView.holder.surface.isValid) {
+    fun start() {
+        if (active.getAndSet(true)) return
+        bgThread = HandlerThread("Cam2BgThread").apply { start() }
+        bgHandler = Handler(bgThread!!.looper)
+
+        previewSurfaceView.holder.setFixedSize(videoWidth, videoHeight)
+        if (previewSurfaceReady || previewSurfaceView.holder.surface.isValid) {
             previewSurfaceReady = true
             openCameraAndEncoder()
         }
-
         startAudioCapture()
+    }
+
+    fun stop() {
+        if (!active.getAndSet(false)) return
+        torchEnabled = false
+        recordingAudio.set(false)
+        try { audioRecord?.stop(); audioRecord?.release() } catch (_: Exception) {}
+        audioRecord = null
+        closeCameraAndEncoder()
+        bgThread?.quitSafely()
+        bgThread = null
+        bgHandler = null
+        onStateUpdated()
     }
 
     private fun findCameraId(): String? {
@@ -111,22 +133,29 @@ class HardwareCamStreamer(
 
     @SuppressLint("MissingPermission")
     private fun openCameraAndEncoder() {
-        if (!previewSurfaceReady) return
+        if (!active.get() || !previewSurfaceReady) return
         closeCameraAndEncoder()
 
+        previewSurfaceView.holder.setFixedSize(videoWidth, videoHeight)
         setupEncoder()
         val camId = findCameraId() ?: return
 
         try {
             cameraManager.openCamera(camId, object : CameraDevice.StateCallback() {
                 override fun onOpened(camera: CameraDevice) {
+                    if (!active.get()) {
+                        camera.close()
+                        return
+                    }
                     cameraDevice = camera
                     createCaptureSession()
                 }
+
                 override fun onDisconnected(camera: CameraDevice) {
                     camera.close()
                     cameraDevice = null
                 }
+
                 override fun onError(camera: CameraDevice, error: Int) {
                     camera.close()
                     cameraDevice = null
@@ -211,12 +240,17 @@ class HardwareCamStreamer(
 
             cam.createCaptureSession(listOf(prevSurf, encSurf), object : CameraCaptureSession.StateCallback() {
                 override fun onConfigured(session: CameraCaptureSession) {
+                    if (!active.get()) {
+                        session.close()
+                        return
+                    }
                     captureSession = session
                     try {
                         session.setRepeatingRequest(builder.build(), null, bgHandler)
                     } catch (_: Exception) {
                     }
                 }
+
                 override fun onConfigureFailed(session: CameraCaptureSession) {}
             }, bgHandler)
         } catch (e: Exception) {
@@ -248,8 +282,8 @@ class HardwareCamStreamer(
             recordingAudio.set(true)
 
             Thread {
-                val pcmBuf = ByteArray(1920) // 20ms at 48kHz mono 16-bit
-                while (recordingAudio.get()) {
+                val pcmBuf = ByteArray(1920)
+                while (recordingAudio.get() && active.get()) {
                     val read = rec.read(pcmBuf, 0, pcmBuf.size)
                     if (read > 0 && micEnabled) {
                         streamClient.sendAudioFrame(System.nanoTime() / 1000L, pcmBuf, read)
@@ -264,15 +298,24 @@ class HardwareCamStreamer(
     fun switchCamera() {
         facingBack = !facingBack
         if (!facingBack) torchEnabled = false
-        openCameraAndEncoder()
+        if (active.get()) openCameraAndEncoder()
         onStateUpdated()
+    }
+
+    fun cycleResolution() {
+        val next = when (resolution) {
+            "480p" -> "720p"
+            "720p" -> "1080p"
+            else -> "480p"
+        }
+        setResolution(next)
     }
 
     fun setResolution(newRes: String) {
         if (newRes != "480p" && newRes != "720p" && newRes != "1080p") return
         if (resolution == newRes) return
         resolution = newRes
-        openCameraAndEncoder()
+        if (active.get()) openCameraAndEncoder()
         onStateUpdated()
     }
 
@@ -284,12 +327,12 @@ class HardwareCamStreamer(
         }
         if (fps == clamped) return
         fps = clamped
-        openCameraAndEncoder()
+        if (active.get()) openCameraAndEncoder()
         onStateUpdated()
     }
 
     fun toggleTorch() {
-        if (!facingBack) return
+        if (!facingBack || !active.get()) return
         torchEnabled = !torchEnabled
         val builder = previewBuilder ?: return
         val session = captureSession ?: return
@@ -310,6 +353,7 @@ class HardwareCamStreamer(
     }
 
     fun triggerAutoFocus() {
+        if (!active.get()) return
         val builder = previewBuilder ?: return
         val session = captureSession ?: return
         try {
@@ -335,11 +379,6 @@ class HardwareCamStreamer(
     }
 
     fun release() {
-        recordingAudio.set(false)
-        try { audioRecord?.stop(); audioRecord?.release() } catch (_: Exception) {}
-        audioRecord = null
-        closeCameraAndEncoder()
-        bgThread?.quitSafely()
-        bgThread = null
+        stop()
     }
 }
