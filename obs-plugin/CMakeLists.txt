@@ -17,6 +17,10 @@ target_include_directories(phone-obs-cam PRIVATE
     "${OBS_SDK_DIR}/include"
 )
 
+target_compile_options(phone-obs-cam PRIVATE
+    $<$<CXX_COMPILER_ID:MSVC>:/utf-8>
+)
+
 target_compile_definitions(phone-obs-cam PRIVATE
     UNICODE
     _UNICODE

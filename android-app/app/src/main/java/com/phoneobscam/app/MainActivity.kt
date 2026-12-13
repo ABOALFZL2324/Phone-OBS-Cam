@@ -8,9 +8,12 @@ import android.os.Build
 import android.os.Bundle
 import android.view.GestureDetector
 import android.view.MotionEvent
+import android.view.ScaleGestureDetector
 import android.view.View
 import android.view.WindowManager
+import android.widget.SeekBar
 import android.widget.Toast
+import androidx.activity.OnBackPressedCallback
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
@@ -20,6 +23,7 @@ import androidx.core.view.WindowInsetsControllerCompat
 import com.journeyapps.barcodescanner.ScanContract
 import com.journeyapps.barcodescanner.ScanOptions
 import com.phoneobscam.app.databinding.ActivityMainBinding
+import java.util.Locale
 import java.util.UUID
 
 class MainActivity : AppCompatActivity(), ObsStreamClient.Listener {
@@ -32,6 +36,7 @@ class MainActivity : AppCompatActivity(), ObsStreamClient.Listener {
     private var dimEnabled = false
     private var isPersian = true
     private var pendingHostToConnect: String? = null
+    private var updatingSeekBar = false
 
     private val permissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
@@ -84,8 +89,27 @@ class MainActivity : AppCompatActivity(), ObsStreamClient.Listener {
         )
 
         setupClicks()
+        setupTouchGestures()
+        setupBackHandler()
         applyLocalizedUi()
         streamClient.startDiscovery()
+    }
+
+    private fun setupBackHandler() {
+        onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
+            override fun handleOnBackPressed() {
+                if (dimEnabled) {
+                    setDimMode(false)
+                } else if (streamClient.isConnected()) {
+                    streamClient.disconnect()
+                    camStreamer.stop()
+                    updateStreamMode(false)
+                } else {
+                    isEnabled = false
+                    onBackPressedDispatcher.onBackPressed()
+                }
+            }
+        })
     }
 
     private fun setupClicks() {
@@ -131,6 +155,17 @@ class MainActivity : AppCompatActivity(), ObsStreamClient.Listener {
         binding.btnRes.setOnClickListener { camStreamer.cycleResolution() }
         binding.btnDim.setOnClickListener { setDimMode(true) }
 
+        binding.zoomSeekBar.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+            override fun onProgressChanged(seekBar: SeekBar?, progress: Int, fromUser: Boolean) {
+                if (!fromUser || updatingSeekBar) return
+                val maxZ = camStreamer.maxZoomRatio.coerceAtLeast(1.0f)
+                val targetZoom = 1.0f + (progress / 100f) * (maxZ - 1.0f)
+                camStreamer.setZoom(targetZoom)
+            }
+            override fun onStartTrackingTouch(seekBar: SeekBar?) {}
+            override fun onStopTrackingTouch(seekBar: SeekBar?) {}
+        })
+
         val doubleTap = GestureDetector(this, object : GestureDetector.SimpleOnGestureListener() {
             override fun onDoubleTap(e: MotionEvent): Boolean {
                 setDimMode(false)
@@ -141,6 +176,49 @@ class MainActivity : AppCompatActivity(), ObsStreamClient.Listener {
             doubleTap.onTouchEvent(event)
             true
         }
+    }
+
+    private fun setupTouchGestures() {
+        binding.zoomSeekBar.max = 100
+
+        val scaleDetector = ScaleGestureDetector(this, object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
+            override fun onScale(detector: ScaleGestureDetector): Boolean {
+                val nextZoom = camStreamer.zoomRatio * detector.scaleFactor
+                camStreamer.setZoom(nextZoom)
+                return true
+            }
+        })
+
+        val tapDetector = GestureDetector(this, object : GestureDetector.SimpleOnGestureListener() {
+            override fun onSingleTapConfirmed(e: MotionEvent): Boolean {
+                val w = binding.previewSurface.width.coerceAtLeast(1)
+                val h = binding.previewSurface.height.coerceAtLeast(1)
+                val nx = e.x / w.toFloat()
+                val ny = e.y / h.toFloat()
+                camStreamer.focusAt(nx, ny)
+                showFocusRing(e.x, e.y)
+                return true
+            }
+        })
+
+        binding.previewSurface.setOnTouchListener { _, event ->
+            scaleDetector.onTouchEvent(event)
+            tapDetector.onTouchEvent(event)
+            true
+        }
+    }
+
+    private fun showFocusRing(x: Float, y: Float) {
+        val ring = binding.focusRing
+        ring.x = x - ring.width / 2f
+        ring.y = y - ring.height / 2f
+        ring.visibility = View.VISIBLE
+        ring.removeCallbacks(hideFocusRunnable)
+        ring.postDelayed(hideFocusRunnable, 800)
+    }
+
+    private val hideFocusRunnable = Runnable {
+        binding.focusRing.visibility = View.GONE
     }
 
     private fun startConnectionFlow(hostPort: String) {
@@ -231,6 +309,13 @@ class MainActivity : AppCompatActivity(), ObsStreamClient.Listener {
         binding.btnTorch.setTextColor(Color.parseColor(if (camStreamer.torchEnabled) "#FACC15" else "#FFFFFF"))
         binding.btnMic.text = if (camStreamer.micEnabled) "🎙️" else "🔇"
         binding.btnMic.setTextColor(Color.parseColor(if (camStreamer.micEnabled) "#6EE7B7" else "#FCA5A5"))
+
+        binding.tvZoomVal.text = String.format(Locale.US, "%.1fx", camStreamer.zoomRatio)
+        val maxZ = camStreamer.maxZoomRatio.coerceAtLeast(1.01f)
+        val pct = (((camStreamer.zoomRatio - 1.0f) / (maxZ - 1.0f)) * 100f).toInt().coerceIn(0, 100)
+        updatingSeekBar = true
+        binding.zoomSeekBar.progress = pct
+        updatingSeekBar = false
     }
 
     private fun updateStreamMode(streaming: Boolean) {
@@ -284,6 +369,8 @@ class MainActivity : AppCompatActivity(), ObsStreamClient.Listener {
                 "auto_focus" -> camStreamer.triggerAutoFocus()
                 "set_resolution" -> (value as? String)?.let { camStreamer.setResolution(it) }
                 "set_fps" -> (value as? Number)?.let { camStreamer.setFps(it.toInt()) }
+                "set_zoom" -> (value as? Number)?.let { camStreamer.setZoom(it.toFloat()) }
+                "set_exposure" -> (value as? Number)?.let { camStreamer.setExposure(it.toInt()) }
             }
         }
     }

@@ -88,6 +88,19 @@ uint32_t ExtractJsonUint(const std::string& json, const std::string& key, uint32
     }
 }
 
+std::string EscapeJson(const std::string& s) {
+    std::string out;
+    out.reserve(s.size() + 8);
+    for (char c : s) {
+        if (c == '"') out += "\\\"";
+        else if (c == '\\') out += "\\\\";
+        else if (c == '\n') out += "\\n";
+        else if (c == '\r') out += "\\r";
+        else out += c;
+    }
+    return out;
+}
+
 uint64_t NowNs() {
     return os_gettime_ns();
 }
@@ -101,6 +114,7 @@ struct PhoneHub::ClientSession {
     uint32_t width = 1920;
     uint32_t height = 1080;
     uint32_t fps = 30;
+    uint64_t nextAudioTs = 0;
     std::atomic<bool> active{ true };
 };
 
@@ -230,25 +244,23 @@ std::string PhoneHub::ResolveTargetPhoneIdLocked(const std::string& requestedId)
 
 void PhoneHub::DispatchVideoFrame(const std::string& phoneId, uint32_t width, uint32_t height, uint32_t stride,
                                   const uint8_t* yPlane, const uint8_t* uvPlane, uint64_t timestampNs) {
-    std::vector<obs_source_t*> targets;
+    std::vector<obs_source_t*> normalTargets;
+    std::vector<obs_source_t*> mirrorTargets;
     {
         std::lock_guard<std::mutex> lk(mutex_);
         for (const auto& sub : subscriptions_) {
             if (ResolveTargetPhoneIdLocked(sub.targetPhoneId) == phoneId) {
-                targets.push_back(sub.source);
+                if (sub.mirror) mirrorTargets.push_back(sub.source);
+                else normalTargets.push_back(sub.source);
             }
         }
     }
-    if (targets.empty()) return;
+    if (normalTargets.empty() && mirrorTargets.empty()) return;
 
     obs_source_frame frame{};
     frame.format = VIDEO_FORMAT_NV12;
     frame.width = width;
     frame.height = height;
-    frame.data[0] = const_cast<uint8_t*>(yPlane);
-    frame.linesize[0] = stride;
-    frame.data[1] = const_cast<uint8_t*>(uvPlane);
-    frame.linesize[1] = stride;
     frame.timestamp = timestampNs;
     frame.full_range = false;
     video_format_get_parameters_for_format(
@@ -256,8 +268,44 @@ void PhoneHub::DispatchVideoFrame(const std::string& phoneId, uint32_t width, ui
         frame.color_matrix, frame.color_range_min, frame.color_range_max
     );
 
-    for (obs_source_t* src : targets) {
-        obs_source_output_video(src, &frame);
+    if (!normalTargets.empty()) {
+        frame.data[0] = const_cast<uint8_t*>(yPlane);
+        frame.linesize[0] = stride;
+        frame.data[1] = const_cast<uint8_t*>(uvPlane);
+        frame.linesize[1] = stride;
+        for (obs_source_t* src : normalTargets) {
+            obs_source_output_video(src, &frame);
+        }
+    }
+
+    if (!mirrorTargets.empty()) {
+        std::vector<uint8_t> mY(static_cast<size_t>(width) * height);
+        std::vector<uint8_t> mUV(static_cast<size_t>(width) * (height / 2));
+        for (uint32_t y = 0; y < height; ++y) {
+            const uint8_t* srcRow = yPlane + static_cast<size_t>(y) * stride;
+            uint8_t* dstRow = mY.data() + static_cast<size_t>(y) * width;
+            for (uint32_t x = 0; x < width; ++x) {
+                dstRow[x] = srcRow[width - 1 - x];
+            }
+        }
+        uint32_t uvH = height / 2;
+        uint32_t halfW = width / 2;
+        for (uint32_t y = 0; y < uvH; ++y) {
+            const uint8_t* srcRow = uvPlane + static_cast<size_t>(y) * stride;
+            uint8_t* dstRow = mUV.data() + static_cast<size_t>(y) * width;
+            for (uint32_t x = 0; x < halfW; ++x) {
+                uint32_t sx = (halfW - 1 - x) * 2;
+                dstRow[x * 2] = srcRow[sx];
+                dstRow[x * 2 + 1] = srcRow[sx + 1];
+            }
+        }
+        frame.data[0] = mY.data();
+        frame.linesize[0] = width;
+        frame.data[1] = mUV.data();
+        frame.linesize[1] = width;
+        for (obs_source_t* src : mirrorTargets) {
+            obs_source_output_video(src, &frame);
+        }
     }
 }
 
@@ -391,7 +439,14 @@ void PhoneHub::HandleClient(uintptr_t rawSock) {
         } else if (type == PKT_AUDIO_PCM && !registeredId.empty() && payload.size() > 8) {
             const uint8_t* pcmData = payload.data() + 8;
             size_t pcmBytes = payload.size() - 8;
-            DispatchAudioFrame(registeredId, pcmData, pcmBytes, NowNs());
+            uint64_t now = NowNs();
+            uint64_t frames = static_cast<uint64_t>(pcmBytes / 2);
+            if (session->nextAudioTs == 0 || now > session->nextAudioTs + 120000000ULL ||
+                session->nextAudioTs > now + 120000000ULL) {
+                session->nextAudioTs = now;
+            }
+            DispatchAudioFrame(registeredId, pcmData, pcmBytes, session->nextAudioTs);
+            session->nextAudioTs += (frames * 1000000000ULL) / 48000ULL;
         } else if (type == PKT_PING) {
             uint8_t pong[9];
             WriteBE32(pong, PACKET_MAGIC);
@@ -511,14 +566,38 @@ void PhoneHub::HttpServerLoop() {
 
 void PhoneHub::HandleHttpClient(uintptr_t rawSock) {
     SOCKET s = static_cast<SOCKET>(rawSock);
-    char reqBuf[4096];
-    int n = recv(s, reqBuf, sizeof(reqBuf) - 1, 0);
-    if (n <= 0) {
+    std::string req;
+    char tmp[4096];
+    size_t headerEnd = std::string::npos;
+    size_t contentLen = 0;
+
+    while (req.size() < 65536) {
+        int n = recv(s, tmp, sizeof(tmp), 0);
+        if (n <= 0) break;
+        req.append(tmp, static_cast<size_t>(n));
+        if (headerEnd == std::string::npos) {
+            headerEnd = req.find("\r\n\r\n");
+            if (headerEnd != std::string::npos) {
+                std::string lowerHdr = req.substr(0, headerEnd);
+                std::transform(lowerHdr.begin(), lowerHdr.end(), lowerHdr.begin(), ::tolower);
+                auto clPos = lowerHdr.find("content-length:");
+                if (clPos != std::string::npos) {
+                    try {
+                        contentLen = std::stoul(lowerHdr.substr(clPos + 15));
+                    } catch (...) {
+                        contentLen = 0;
+                    }
+                }
+            }
+        }
+        if (headerEnd != std::string::npos && req.size() >= headerEnd + 4 + contentLen) {
+            break;
+        }
+    }
+    if (req.empty()) {
         closesocket(s);
         return;
     }
-    reqBuf[n] = '\0';
-    std::string req(reqBuf);
 
     std::string body;
     std::string contentType = "text/html; charset=utf-8";
@@ -530,7 +609,7 @@ void PhoneHub::HandleHttpClient(uintptr_t rawSock) {
         oss << "{\"ip\":\"" << GetPrimaryLocalIp() << "\",\"port\":" << TCP_STREAM_PORT << ",\"phones\":[";
         for (size_t i = 0; i < phones.size(); ++i) {
             if (i > 0) oss << ",";
-            oss << "{\"id\":\"" << phones[i].id << "\",\"name\":\"" << phones[i].name
+            oss << "{\"id\":\"" << EscapeJson(phones[i].id) << "\",\"name\":\"" << EscapeJson(phones[i].name)
                 << "\",\"width\":" << phones[i].width << ",\"height\":" << phones[i].height
                 << ",\"fps\":" << phones[i].fps << "}";
         }
@@ -538,8 +617,7 @@ void PhoneHub::HandleHttpClient(uintptr_t rawSock) {
         body = oss.str();
     } else if (req.rfind("POST /api/control", 0) == 0) {
         contentType = "application/json; charset=utf-8";
-        auto pos = req.find("\r\n\r\n");
-        std::string payload = (pos != std::string::npos) ? req.substr(pos + 4) : "";
+        std::string payload = (headerEnd != std::string::npos) ? req.substr(headerEnd + 4, contentLen) : "";
         std::string pid = ExtractJsonString(payload, "phoneId", "auto");
         bool ok = SendControlCommand(pid, payload);
         body = ok ? "{\"ok\":true}" : "{\"ok\":false}";
@@ -652,6 +730,16 @@ async function refresh(){
           <button onclick="cmd('${p.id}','set_resolution','720p','720p')">720p</button>
           <button onclick="cmd('${p.id}','set_resolution','1080p','1080p')">1080p</button>
         </div>
+
+        <div class="sec-label">زوم (Zoom): <span id="zv-${p.id}">1.0x</span></div>
+        <input type="range" min="1" max="4" step="0.1" value="1" style="width:100%;accent-color:#3b82f6;margin-bottom:6px"
+               oninput="document.getElementById('zv-${p.id}').textContent=Number(this.value).toFixed(1)+'x'"
+               onchange="cmd('${p.id}','set_zoom',Number(this.value),'زوم ' + Number(this.value).toFixed(1)+'x')" />
+
+        <div class="sec-label">روشنایی (Exposure): <span id="ev-${p.id}">0</span></div>
+        <input type="range" min="-4" max="4" step="1" value="0" style="width:100%;accent-color:#3b82f6;margin-bottom:6px"
+               oninput="document.getElementById('ev-${p.id}').textContent=this.value"
+               onchange="cmd('${p.id}','set_exposure',Number(this.value),'روشنایی ' + this.value)" />
 
         <div class="sec-label">فریم‌ریت</div>
         <div class="btn-row">

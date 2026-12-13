@@ -2,6 +2,7 @@
 #include <windows.h>
 #include <shellapi.h>
 #include <string>
+#include <cstdio>
 
 #include "phone-hub.h"
 
@@ -47,6 +48,26 @@ static void phone_cam_get_defaults(obs_data_t* settings) {
     obs_data_set_default_string(settings, "resolution", "1080p");
     obs_data_set_default_int(settings, "fps", 30);
     obs_data_set_default_bool(settings, "mirror", false);
+    obs_data_set_default_double(settings, "zoom", 1.0);
+    obs_data_set_default_int(settings, "exposure", 0);
+}
+
+static void populate_phone_list(obs_property_t* phoneList) {
+    obs_property_list_clear(phoneList);
+    obs_property_list_add_string(phoneList, "Auto (اولین گوشی متصل / First Connected)", "auto");
+    auto phones = PhoneHub::Instance().GetConnectedPhones();
+    for (const auto& p : phones) {
+        std::string label = p.name + " (" + std::to_string(p.width) + "x" + std::to_string(p.height) + ")";
+        obs_property_list_add_string(phoneList, label.c_str(), p.id.c_str());
+    }
+}
+
+static bool on_btn_refresh_phones(obs_properties_t* props, obs_property_t*, void*) {
+    obs_property_t* phoneList = obs_properties_get(props, "phone_id");
+    if (phoneList) {
+        populate_phone_list(phoneList);
+    }
+    return true;
 }
 
 static bool on_btn_switch_cam(obs_properties_t*, obs_property_t*, void* data) {
@@ -104,43 +125,83 @@ static bool on_fps_changed(void* data, obs_properties_t*, obs_property_t*, obs_d
     return false;
 }
 
+static bool on_zoom_changed(void* data, obs_properties_t*, obs_property_t*, obs_data_t* settings) {
+    auto* ctx = static_cast<PhoneCamSource*>(data);
+    double zoom = obs_data_get_double(settings, "zoom");
+    char buf[96];
+    std::snprintf(buf, sizeof(buf), "{\"action\":\"set_zoom\",\"value\":%.2f}", zoom);
+    PhoneHub::Instance().SendControlCommand(ctx->targetPhoneId, buf);
+    return false;
+}
+
+static bool on_exposure_changed(void* data, obs_properties_t*, obs_property_t*, obs_data_t* settings) {
+    auto* ctx = static_cast<PhoneCamSource*>(data);
+    long long exp = obs_data_get_int(settings, "exposure");
+    std::string cmd = "{\"action\":\"set_exposure\",\"value\":" + std::to_string(exp) + "}";
+    PhoneHub::Instance().SendControlCommand(ctx->targetPhoneId, cmd);
+    return false;
+}
+
 static obs_properties_t* phone_cam_get_properties(void* data) {
     auto* ctx = static_cast<PhoneCamSource*>(data);
     obs_properties_t* props = obs_properties_create();
 
+    // Group 1: Connection & Phone Selection
+    obs_properties_t* connGroup = obs_properties_create();
     obs_property_t* phoneList = obs_properties_add_list(
-        props, "phone_id", "Phone Device", OBS_COMBO_TYPE_LIST, OBS_COMBO_FORMAT_STRING
+        connGroup, "phone_id", "انتخاب گوشی / Phone Device",
+        OBS_COMBO_TYPE_LIST, OBS_COMBO_FORMAT_STRING
     );
-    obs_property_list_add_string(phoneList, "Auto (First Connected Phone)", "auto");
+    populate_phone_list(phoneList);
+    obs_properties_add_button(connGroup, "btn_refresh", "🔄 رفرش لیست گوشی‌ها / Refresh Phones", on_btn_refresh_phones);
+    obs_properties_add_group(props, "grp_conn", "📱 اتصال و انتخاب گوشی (Connection)", OBS_GROUP_NORMAL, connGroup);
 
-    auto phones = PhoneHub::Instance().GetConnectedPhones();
-    for (const auto& p : phones) {
-        std::string label = p.name + " (" + std::to_string(p.width) + "x" + std::to_string(p.height) + ")";
-        obs_property_list_add_string(phoneList, label.c_str(), p.id.c_str());
-    }
-
+    // Group 2: Video Quality & Orientation
+    obs_properties_t* videoGroup = obs_properties_create();
     obs_property_t* resList = obs_properties_add_list(
-        props, "resolution", "Resolution", OBS_COMBO_TYPE_LIST, OBS_COMBO_FORMAT_STRING
+        videoGroup, "resolution", "رزولوشن / Resolution",
+        OBS_COMBO_TYPE_LIST, OBS_COMBO_FORMAT_STRING
     );
-    obs_property_list_add_string(resList, "480p", "480p");
-    obs_property_list_add_string(resList, "720p", "720p");
-    obs_property_list_add_string(resList, "1080p", "1080p");
+    obs_property_list_add_string(resList, "480p (سریع‌تر)", "480p");
+    obs_property_list_add_string(resList, "720p (متعادل و کم‌تاخیر)", "720p");
+    obs_property_list_add_string(resList, "1080p (Full HD)", "1080p");
     obs_property_set_modified_callback2(resList, on_res_changed, ctx);
 
     obs_property_t* fpsList = obs_properties_add_list(
-        props, "fps", "Frame Rate", OBS_COMBO_TYPE_LIST, OBS_COMBO_FORMAT_INT
+        videoGroup, "fps", "فریم‌ریت / Frame Rate",
+        OBS_COMBO_TYPE_LIST, OBS_COMBO_FORMAT_INT
     );
     obs_property_list_add_int(fpsList, "24 fps", 24);
     obs_property_list_add_int(fpsList, "30 fps", 30);
     obs_property_list_add_int(fpsList, "60 fps", 60);
     obs_property_set_modified_callback2(fpsList, on_fps_changed, ctx);
 
-    obs_properties_add_button(props, "btn_switch", "Switch Camera (Front / Back)", on_btn_switch_cam);
-    obs_properties_add_button(props, "btn_torch", "Toggle Flash (Torch)", on_btn_torch);
-    obs_properties_add_button(props, "btn_mic", "Toggle Microphone", on_btn_mic);
-    obs_properties_add_button(props, "btn_focus", "Auto Focus", on_btn_autofocus);
-    obs_properties_add_button(props, "btn_dim", "Toggle Dim Phone Screen", on_btn_dim);
-    obs_properties_add_button(props, "btn_panel", "Open Web Control Panel (http://127.0.0.1:8765)", on_btn_open_panel);
+    obs_properties_add_bool(videoGroup, "mirror", "آینه‌ای کردن تصویر / Mirror Horizontal");
+    obs_properties_add_group(props, "grp_video", "🎥 کیفیت و تصویر (Video & Mirror)", OBS_GROUP_NORMAL, videoGroup);
+
+    // Group 3: Lens, Zoom & Exposure
+    obs_properties_t* lensGroup = obs_properties_create();
+    obs_property_t* zoomProp = obs_properties_add_float_slider(
+        lensGroup, "zoom", "زوم دوربین / Zoom (x)", 1.0, 4.0, 0.1
+    );
+    obs_property_set_modified_callback2(zoomProp, on_zoom_changed, ctx);
+
+    obs_property_t* expProp = obs_properties_add_int_slider(
+        lensGroup, "exposure", "روشنایی / Exposure", -4, 4, 1
+    );
+    obs_property_set_modified_callback2(expProp, on_exposure_changed, ctx);
+
+    obs_properties_add_button(lensGroup, "btn_switch", "🔄 تغییر دوربین جلو و عقب / Switch Camera", on_btn_switch_cam);
+    obs_properties_add_button(lensGroup, "btn_torch", "🔦 روشن/خاموش فلاش / Toggle Flash", on_btn_torch);
+    obs_properties_add_button(lensGroup, "btn_focus", "🎯 فوکوس خودکار / Auto Focus", on_btn_autofocus);
+    obs_properties_add_group(props, "grp_lens", "🔍 لنز، زوم و نور (Lens & Lighting)", OBS_GROUP_NORMAL, lensGroup);
+
+    // Group 4: Audio, Screen & Web Panel
+    obs_properties_t* extraGroup = obs_properties_create();
+    obs_properties_add_button(extraGroup, "btn_mic", "🎙️ قطع/وصل میکروفون گوشی / Toggle Mic", on_btn_mic);
+    obs_properties_add_button(extraGroup, "btn_dim", "🌙 تیره کردن صفحه گوشی / Toggle Dim Screen", on_btn_dim);
+    obs_properties_add_button(extraGroup, "btn_panel", "🌐 باز کردن پنل کنترل وب / Open Web Panel", on_btn_open_panel);
+    obs_properties_add_group(props, "grp_extra", "⚙️ صدا، صفحه و پنل وب (Audio & Controls)", OBS_GROUP_NORMAL, extraGroup);
 
     return props;
 }

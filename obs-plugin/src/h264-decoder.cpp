@@ -186,9 +186,10 @@ bool H264Decoder::Decode(const uint8_t* data, size_t size, uint64_t timestampUs,
 
         IMFSample* allocatedSample = nullptr;
         if (!mftAllocates) {
-            DWORD bufSize = impl_->outStreamInfo.cbSize > 0
-                ? impl_->outStreamInfo.cbSize
-                : (impl_->width > 0 && impl_->height > 0 ? impl_->width * impl_->height * 3 / 2 : 1920 * 1080 * 3 / 2);
+            DWORD minNv12 = (impl_->width > 0 && impl_->height > 0)
+                ? (impl_->width * impl_->height * 3 / 2)
+                : (1920 * 1080 * 3 / 2);
+            DWORD bufSize = impl_->outStreamInfo.cbSize > minNv12 ? impl_->outStreamInfo.cbSize : minNv12;
             IMFMediaBuffer* outBuf = nullptr;
             if (FAILED(MFCreateMemoryBuffer(bufSize, &outBuf))) break;
             MFCreateSample(&allocatedSample);
