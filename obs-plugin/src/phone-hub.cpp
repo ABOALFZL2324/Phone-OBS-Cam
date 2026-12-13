@@ -24,7 +24,8 @@ enum PacketType : uint8_t {
     PKT_VIDEO_H264 = 2,
     PKT_AUDIO_PCM = 3,
     PKT_CONTROL_JSON = 4,
-    PKT_PING = 5
+    PKT_PING = 5,
+    PKT_STATE_UPDATE = 6
 };
 
 uint32_t ReadBE32(const uint8_t* p) {
@@ -88,6 +89,44 @@ uint32_t ExtractJsonUint(const std::string& json, const std::string& key, uint32
     }
 }
 
+int ExtractJsonInt(const std::string& json, const std::string& key, int fallback = 0) {
+    std::string pattern = "\"" + key + "\"";
+    auto pos = json.find(pattern);
+    if (pos == std::string::npos) return fallback;
+    pos = json.find(':', pos + pattern.size());
+    if (pos == std::string::npos) return fallback;
+    try {
+        return std::stoi(json.substr(pos + 1));
+    } catch (...) {
+        return fallback;
+    }
+}
+
+double ExtractJsonDouble(const std::string& json, const std::string& key, double fallback = 0.0) {
+    std::string pattern = "\"" + key + "\"";
+    auto pos = json.find(pattern);
+    if (pos == std::string::npos) return fallback;
+    pos = json.find(':', pos + pattern.size());
+    if (pos == std::string::npos) return fallback;
+    try {
+        return std::stod(json.substr(pos + 1));
+    } catch (...) {
+        return fallback;
+    }
+}
+
+bool ExtractJsonBool(const std::string& json, const std::string& key, bool fallback = false) {
+    std::string pattern = "\"" + key + "\"";
+    auto pos = json.find(pattern);
+    if (pos == std::string::npos) return fallback;
+    pos = json.find(':', pos + pattern.size());
+    if (pos == std::string::npos) return fallback;
+    auto sub = json.substr(pos + 1, 12);
+    if (sub.find("true") != std::string::npos) return true;
+    if (sub.find("false") != std::string::npos) return false;
+    return fallback;
+}
+
 std::string EscapeJson(const std::string& s) {
     std::string out;
     out.reserve(s.size() + 8);
@@ -114,6 +153,16 @@ struct PhoneHub::ClientSession {
     uint32_t width = 1920;
     uint32_t height = 1080;
     uint32_t fps = 30;
+    std::string resolution = "1080p";
+    std::string facing = "back";
+    bool torch = false;
+    bool mic = true;
+    double zoom = 1.0;
+    double maxZoom = 4.0;
+    int exposure = 0;
+    int minExposure = -4;
+    int maxExposure = 4;
+    bool dim = false;
     uint64_t nextAudioTs = 0;
     std::atomic<bool> active{ true };
 };
@@ -203,6 +252,16 @@ std::vector<PhoneSummary> PhoneHub::GetConnectedPhones() {
         item.width = kv.second->width;
         item.height = kv.second->height;
         item.fps = kv.second->fps;
+        item.resolution = kv.second->resolution;
+        item.facing = kv.second->facing;
+        item.torch = kv.second->torch;
+        item.mic = kv.second->mic;
+        item.zoom = kv.second->zoom;
+        item.maxZoom = kv.second->maxZoom;
+        item.exposure = kv.second->exposure;
+        item.minExposure = kv.second->minExposure;
+        item.maxExposure = kv.second->maxExposure;
+        item.dim = kv.second->dim;
         item.connected = kv.second->active.load();
         list.push_back(item);
     }
@@ -447,6 +506,22 @@ void PhoneHub::HandleClient(uintptr_t rawSock) {
             }
             DispatchAudioFrame(registeredId, pcmData, pcmBytes, session->nextAudioTs);
             session->nextAudioTs += (frames * 1000000000ULL) / 48000ULL;
+        } else if (type == PKT_STATE_UPDATE && !registeredId.empty()) {
+            std::string json(reinterpret_cast<const char*>(payload.data()), payload.size());
+            std::lock_guard<std::mutex> lk(mutex_);
+            session->width = ExtractJsonUint(json, "width", session->width);
+            session->height = ExtractJsonUint(json, "height", session->height);
+            session->fps = ExtractJsonUint(json, "fps", session->fps);
+            session->resolution = ExtractJsonString(json, "resolution", session->resolution);
+            session->facing = ExtractJsonString(json, "facing", session->facing);
+            session->torch = ExtractJsonBool(json, "torch", session->torch);
+            session->mic = ExtractJsonBool(json, "mic", session->mic);
+            session->zoom = ExtractJsonDouble(json, "zoom", session->zoom);
+            session->maxZoom = ExtractJsonDouble(json, "maxZoom", session->maxZoom);
+            session->exposure = ExtractJsonInt(json, "exposure", session->exposure);
+            session->minExposure = ExtractJsonInt(json, "minExposure", session->minExposure);
+            session->maxExposure = ExtractJsonInt(json, "maxExposure", session->maxExposure);
+            session->dim = ExtractJsonBool(json, "dim", session->dim);
         } else if (type == PKT_PING) {
             uint8_t pong[9];
             WriteBE32(pong, PACKET_MAGIC);
@@ -611,7 +686,18 @@ void PhoneHub::HandleHttpClient(uintptr_t rawSock) {
             if (i > 0) oss << ",";
             oss << "{\"id\":\"" << EscapeJson(phones[i].id) << "\",\"name\":\"" << EscapeJson(phones[i].name)
                 << "\",\"width\":" << phones[i].width << ",\"height\":" << phones[i].height
-                << ",\"fps\":" << phones[i].fps << "}";
+                << ",\"fps\":" << phones[i].fps
+                << ",\"resolution\":\"" << EscapeJson(phones[i].resolution) << "\""
+                << ",\"facing\":\"" << EscapeJson(phones[i].facing) << "\""
+                << ",\"torch\":" << (phones[i].torch ? "true" : "false")
+                << ",\"mic\":" << (phones[i].mic ? "true" : "false")
+                << ",\"zoom\":" << phones[i].zoom
+                << ",\"maxZoom\":" << phones[i].maxZoom
+                << ",\"exposure\":" << phones[i].exposure
+                << ",\"minExposure\":" << phones[i].minExposure
+                << ",\"maxExposure\":" << phones[i].maxExposure
+                << ",\"dim\":" << (phones[i].dim ? "true" : "false")
+                << "}";
         }
         oss << "]}";
         body = oss.str();
@@ -621,6 +707,85 @@ void PhoneHub::HandleHttpClient(uintptr_t rawSock) {
         std::string pid = ExtractJsonString(payload, "phoneId", "auto");
         bool ok = SendControlCommand(pid, payload);
         body = ok ? "{\"ok\":true}" : "{\"ok\":false}";
+    } else if (req.rfind("GET /dock", 0) == 0) {
+        body = R"HTML(<!DOCTYPE html>
+<html lang="fa" dir="rtl">
+<head>
+<meta charset="UTF-8" />
+<title>Phone OBS Cam Quick Dock</title>
+<style>
+  * { box-sizing:border-box; margin:0; padding:0; }
+  body { font-family:Tahoma,"Segoe UI",sans-serif; background:#1e2028; color:#f8fafc; padding:10px; font-size:12px; }
+  .row { display:flex; align-items:center; flex-wrap:wrap; gap:6px; margin-bottom:8px; }
+  select { flex:1; min-width:130px; background:#111318; color:#f8fafc; border:1px solid #334155; border-radius:6px; padding:5px 8px; font-family:inherit; font-size:12px; }
+  button { background:#2b2f3a; color:#e2e8f0; border:1px solid #3f4654; border-radius:6px; padding:6px 10px; font-family:inherit; font-size:12px; cursor:pointer; transition:0.12s; }
+  button:hover { background:#3b4252; }
+  button.on { background:#10b981; border-color:#10b981; color:#022c22; font-weight:700; }
+  .badge { background:#111318; border:1px solid #334155; padding:5px 8px; border-radius:6px; color:#6ee7b7; direction:ltr; font-family:Consolas,monospace; }
+  .empty { color:#94a3b8; text-align:center; padding:8px; }
+</style>
+</head>
+<body>
+  <div class="row">
+    <select id="phoneSel" onchange="renderActive()"></select>
+    <span id="zoomBadge" class="badge">1.0x</span>
+  </div>
+  <div id="controls" class="row">
+    <button onclick="send('zoom_in',true)">🔍+ زوم</button>
+    <button onclick="send('zoom_out',true)">🔍- زوم</button>
+    <button id="bTorch" onclick="send('toggle_torch',true)">🔦 فلاش</button>
+    <button onclick="send('auto_focus',true)">🎯 فوکوس</button>
+    <button id="bFlip" onclick="send('switch_camera',true)">🔄 دوربین</button>
+    <button id="bMic" onclick="send('toggle_mic',true)">🎙️ صدا</button>
+    <button id="bDim" onclick="send('toggle_dim',true)">🌙 تیره</button>
+  </div>
+  <div id="msg" class="empty" style="display:none">گوشی متصل نیست</div>
+<script>
+let phones = [];
+function getTarget(){
+  const sel = document.getElementById('phoneSel');
+  return sel.value || 'auto';
+}
+async function send(action, value){
+  await fetch('/api/control', {
+    method:'POST',
+    body: JSON.stringify({phoneId: getTarget(), action, value})
+  });
+  setTimeout(poll, 180);
+}
+function renderActive(){
+  const sel = document.getElementById('phoneSel');
+  const p = phones.find(x => x.id === sel.value) || phones[0];
+  const msg = document.getElementById('msg');
+  const ctrl = document.getElementById('controls');
+  if(!p){ msg.style.display='block'; ctrl.style.opacity='0.4'; return; }
+  msg.style.display='none'; ctrl.style.opacity='1';
+  document.getElementById('zoomBadge').textContent = Number(p.zoom).toFixed(1) + 'x';
+  document.getElementById('bTorch').className = p.torch ? 'on' : '';
+  document.getElementById('bMic').className = p.mic ? 'on' : '';
+  document.getElementById('bMic').textContent = p.mic ? '🎙️ صدا: روشن' : '🔇 صدا: قطع';
+  document.getElementById('bDim').className = p.dim ? 'on' : '';
+  document.getElementById('bFlip').textContent = p.facing === 'front' ? '🔄 جلو' : '🔄 عقب';
+}
+async function poll(){
+  try {
+    const r = await fetch('/api/phones', {cache:'no-store'});
+    const d = await r.json();
+    phones = d.phones || [];
+    const sel = document.getElementById('phoneSel');
+    const prev = sel.value;
+    sel.innerHTML = phones.length
+      ? phones.map(p => `<option value="${p.id}">${p.name} (${p.resolution})</option>`).join('')
+      : '<option value="">بدون گوشی</option>';
+    if(prev && phones.some(x => x.id === prev)) sel.value = prev;
+    renderActive();
+  } catch {}
+}
+poll();
+setInterval(poll, 1000);
+</script>
+</body>
+</html>)HTML";
     } else {
         std::string ip = GetPrimaryLocalIp();
         body = R"HTML(<!DOCTYPE html>
@@ -649,6 +814,7 @@ void PhoneHub::HandleHttpClient(uintptr_t rawSock) {
   button { background:#1e293b; color:var(--text); border:1px solid #334155; padding:9px 10px; border-radius:10px; font-family:inherit; font-size:12px; cursor:pointer; transition:0.15s; }
   button:hover { background:#334155; }
   button.primary { background:var(--blue); border-color:var(--blue); font-weight:700; }
+  button.active { background:var(--green); border-color:var(--green); color:#022c22; font-weight:700; }
   button.copy-btn { padding:5px 10px; font-size:11px; background:var(--blue); border-color:var(--blue); }
   .empty { text-align:center; padding:42px 20px; color:var(--muted); line-height:1.9; }
   .guide { margin-top:20px; font-size:12px; color:var(--muted); line-height:1.9; }
@@ -661,9 +827,14 @@ void PhoneHub::HandleHttpClient(uintptr_t rawSock) {
   <div class="top">
     <h1>📷 پنل کنترل مرکزی Phone OBS Cam</h1>
     <div class="pill">
+      <span>آدرس داک سریع OBS:</span>
+      <code id="dockCode">http://127.0.0.1:8765/dock</code>
+      <button class="copy-btn" onclick="copyText('dockCode','آدرس داک کپی شد!')">کپی</button>
+    </div>
+    <div class="pill">
       <span>آدرس اتصال شبکه:</span>
       <code id="addrCode">)HTML" + ip + R"HTML(:8766</code>
-      <button class="copy-btn" onclick="copyAddr()">کپی</button>
+      <button class="copy-btn" onclick="copyText('addrCode','آدرس شبکه کپی شد!')">کپی</button>
     </div>
   </div>
 
@@ -681,15 +852,18 @@ void PhoneHub::HandleHttpClient(uintptr_t rawSock) {
   <div id="toast" class="toast">انجام شد!</div>
 
 <script>
+let draggingId = null;
+let lastIdsKey = '';
+
 function showToast(txt){
   const t = document.getElementById('toast');
   t.textContent = txt;
   t.classList.add('show');
-  setTimeout(()=>t.classList.remove('show'), 1600);
+  setTimeout(()=>t.classList.remove('show'), 1400);
 }
-function copyAddr(){
-  navigator.clipboard.writeText(document.getElementById('addrCode').textContent);
-  showToast('آدرس کپی شد!');
+function copyText(elId, msg){
+  navigator.clipboard.writeText(document.getElementById(elId).textContent);
+  showToast(msg);
 }
 async function cmd(phoneId, action, value, label){
   const r = await fetch('/api/control', {
@@ -697,68 +871,115 @@ async function cmd(phoneId, action, value, label){
     body: JSON.stringify({phoneId, action, value})
   });
   const d = await r.json();
-  showToast(d.ok ? ('ارسال شد: ' + label) : 'خطا در ارسال دستور');
-  setTimeout(refresh, 400);
+  showToast(d.ok ? ('انجام شد: ' + label) : 'گوشی متصل نیست');
+  setTimeout(refresh, 200);
+}
+function buildCard(p){
+  return `
+    <div class="card" id="card-${p.id}">
+      <div class="card-head">
+        <div class="phone-name"><span class="dot"></span> <span id="nm-${p.id}"></span></div>
+        <div class="specs" id="sp-${p.id}"></div>
+      </div>
+
+      <div class="sec-label">دوربین و نور</div>
+      <div class="btn-row">
+        <button id="cam-${p.id}" onclick="cmd('${p.id}','switch_camera',true,'تغییر دوربین')">🔄 جلو/عقب</button>
+        <button id="tr-${p.id}" onclick="cmd('${p.id}','toggle_torch',true,'فلاش')">🔦 فلاش</button>
+        <button onclick="cmd('${p.id}','auto_focus',true,'فوکوس خودکار')">🎯 فوکوس</button>
+      </div>
+
+      <div class="sec-label">زوم (Zoom): <span id="zv-${p.id}">1.0x</span></div>
+      <div style="display:flex;gap:8px;align-items:center;margin-bottom:6px">
+        <button onclick="cmd('${p.id}','zoom_out',true,'زوم -')">🔍-</button>
+        <input id="zr-${p.id}" type="range" min="1" max="4" step="0.1" value="1" style="flex:1;accent-color:#3b82f6"
+               onmousedown="draggingId='${p.id}'" onmouseup="draggingId=null" ontouchstart="draggingId='${p.id}'" ontouchend="draggingId=null"
+               oninput="document.getElementById('zv-${p.id}').textContent=Number(this.value).toFixed(1)+'x'"
+               onchange="draggingId=null;cmd('${p.id}','set_zoom',Number(this.value),'زوم ' + Number(this.value).toFixed(1)+'x')" />
+        <button onclick="cmd('${p.id}','zoom_in',true,'زوم +')">🔍+</button>
+      </div>
+
+      <div class="sec-label">روشنایی (Exposure): <span id="ev-${p.id}">0</span></div>
+      <input id="er-${p.id}" type="range" min="-4" max="4" step="1" value="0" style="width:100%;accent-color:#3b82f6;margin-bottom:6px"
+             onmousedown="draggingId='${p.id}'" onmouseup="draggingId=null" ontouchstart="draggingId='${p.id}'" ontouchend="draggingId=null"
+             oninput="document.getElementById('ev-${p.id}').textContent=this.value"
+             onchange="draggingId=null;cmd('${p.id}','set_exposure',Number(this.value),'روشنایی ' + this.value)" />
+
+      <div class="sec-label">کیفیت تصویر</div>
+      <div class="btn-row">
+        <button id="r480-${p.id}" onclick="cmd('${p.id}','set_resolution','480p','480p')">480p</button>
+        <button id="r720-${p.id}" onclick="cmd('${p.id}','set_resolution','720p','720p')">720p</button>
+        <button id="r1080-${p.id}" onclick="cmd('${p.id}','set_resolution','1080p','1080p')">1080p</button>
+      </div>
+
+      <div class="sec-label">فریم‌ریت</div>
+      <div class="btn-row">
+        <button id="f24-${p.id}" onclick="cmd('${p.id}','set_fps',24,'24 fps')">24 fps</button>
+        <button id="f30-${p.id}" onclick="cmd('${p.id}','set_fps',30,'30 fps')">30 fps</button>
+        <button id="f60-${p.id}" onclick="cmd('${p.id}','set_fps',60,'60 fps')">60 fps</button>
+      </div>
+
+      <div class="sec-label">صدا و صفحه گوشی</div>
+      <div class="btn-row-2">
+        <button id="mc-${p.id}" onclick="cmd('${p.id}','toggle_mic',true,'میکروفون')">🎙️ صدا</button>
+        <button id="dm-${p.id}" onclick="cmd('${p.id}','toggle_dim',true,'تیره کردن صفحه')">🌙 تیره کردن صفحه</button>
+      </div>
+    </div>`;
+}
+function updateCard(p){
+  document.getElementById('nm-' + p.id).textContent = p.name;
+  document.getElementById('sp-' + p.id).textContent = `${p.width}x${p.height} • ${p.fps}fps`;
+  document.getElementById('cam-' + p.id).textContent = p.facing === 'front' ? '🔄 دوربین: جلو' : '🔄 دوربین: عقب';
+  const tr = document.getElementById('tr-' + p.id);
+  tr.classList.toggle('active', !!p.torch);
+  tr.textContent = p.torch ? '🔦 فلاش: روشن' : '🔦 فلاش: خاموش';
+  const mc = document.getElementById('mc-' + p.id);
+  mc.classList.toggle('active', !!p.mic);
+  mc.textContent = p.mic ? '🎙️ صدا: روشن' : '🔇 صدا: قطع';
+  const dm = document.getElementById('dm-' + p.id);
+  dm.classList.toggle('active', !!p.dim);
+
+  ['480p','720p','1080p'].forEach(r => {
+    document.getElementById('r' + r.replace('p','') + '-' + p.id).classList.toggle('active', p.resolution === r);
+  });
+  [24,30,60].forEach(f => {
+    document.getElementById('f' + f + '-' + p.id).classList.toggle('active', Number(p.fps) === f);
+  });
+
+  if(draggingId !== p.id){
+    const zr = document.getElementById('zr-' + p.id);
+    zr.max = Number(p.maxZoom || 4).toFixed(1);
+    zr.value = Number(p.zoom || 1).toFixed(1);
+    document.getElementById('zv-' + p.id).textContent = Number(p.zoom || 1).toFixed(1) + 'x';
+    const er = document.getElementById('er-' + p.id);
+    er.min = p.minExposure ?? -4;
+    er.max = p.maxExposure ?? 4;
+    er.value = p.exposure ?? 0;
+    document.getElementById('ev-' + p.id).textContent = p.exposure ?? 0;
+  }
 }
 async function refresh(){
   try {
-    const r = await fetch('/api/phones');
+    const r = await fetch('/api/phones', {cache:'no-store'});
     const d = await r.json();
     document.getElementById('addrCode').textContent = d.ip + ':' + d.port;
     const grid = document.getElementById('phonesGrid');
-    if(!d.phones.length){
+    const list = d.phones || [];
+    const idsKey = list.map(p => p.id).join(',');
+    if(!list.length){
+      lastIdsKey = '';
       grid.innerHTML = '<div class="card empty">هنوز هیچ گوشی متصل نشده است.<br/>برنامه <strong>Phone OBS Cam</strong> را روی گوشی باز کرده و دکمه اتصال را بزنید.</div>';
       return;
     }
-    grid.innerHTML = d.phones.map(p => `
-      <div class="card">
-        <div class="card-head">
-          <div class="phone-name"><span class="dot"></span> ${p.name}</div>
-          <div class="specs">${p.width}x${p.height} • ${p.fps}fps</div>
-        </div>
-
-        <div class="sec-label">دوربین و نور</div>
-        <div class="btn-row">
-          <button class="primary" onclick="cmd('${p.id}','switch_camera',true,'تغییر دوربین')">🔄 جلو/عقب</button>
-          <button onclick="cmd('${p.id}','toggle_torch',true,'فلاش')">🔦 فلاش</button>
-          <button onclick="cmd('${p.id}','auto_focus',true,'فوکوس خودکار')">🎯 فوکوس</button>
-        </div>
-
-        <div class="sec-label">کیفیت تصویر</div>
-        <div class="btn-row">
-          <button onclick="cmd('${p.id}','set_resolution','480p','480p')">480p</button>
-          <button onclick="cmd('${p.id}','set_resolution','720p','720p')">720p</button>
-          <button onclick="cmd('${p.id}','set_resolution','1080p','1080p')">1080p</button>
-        </div>
-
-        <div class="sec-label">زوم (Zoom): <span id="zv-${p.id}">1.0x</span></div>
-        <input type="range" min="1" max="4" step="0.1" value="1" style="width:100%;accent-color:#3b82f6;margin-bottom:6px"
-               oninput="document.getElementById('zv-${p.id}').textContent=Number(this.value).toFixed(1)+'x'"
-               onchange="cmd('${p.id}','set_zoom',Number(this.value),'زوم ' + Number(this.value).toFixed(1)+'x')" />
-
-        <div class="sec-label">روشنایی (Exposure): <span id="ev-${p.id}">0</span></div>
-        <input type="range" min="-4" max="4" step="1" value="0" style="width:100%;accent-color:#3b82f6;margin-bottom:6px"
-               oninput="document.getElementById('ev-${p.id}').textContent=this.value"
-               onchange="cmd('${p.id}','set_exposure',Number(this.value),'روشنایی ' + this.value)" />
-
-        <div class="sec-label">فریم‌ریت</div>
-        <div class="btn-row">
-          <button onclick="cmd('${p.id}','set_fps',24,'24 fps')">24 fps</button>
-          <button onclick="cmd('${p.id}','set_fps',30,'30 fps')">30 fps</button>
-          <button onclick="cmd('${p.id}','set_fps',60,'60 fps')">60 fps</button>
-        </div>
-
-        <div class="sec-label">صدا و صفحه گوشی</div>
-        <div class="btn-row-2">
-          <button onclick="cmd('${p.id}','toggle_mic',true,'میکروفون')">🎙️ قطع/وصل صدا</button>
-          <button onclick="cmd('${p.id}','toggle_dim',true,'تیره کردن صفحه')">🌙 تیره کردن صفحه</button>
-        </div>
-      </div>
-    `).join('');
+    if(idsKey !== lastIdsKey){
+      lastIdsKey = idsKey;
+      grid.innerHTML = list.map(buildCard).join('');
+    }
+    list.forEach(updateCard);
   } catch {}
 }
 refresh();
-setInterval(refresh, 2500);
+setInterval(refresh, 1000);
 </script>
 </body>
 </html>)HTML";
@@ -767,6 +988,7 @@ setInterval(refresh, 2500);
     std::ostringstream resp;
     resp << "HTTP/1.1 200 OK\r\n"
          << "Content-Type: " << contentType << "\r\n"
+         << "Cache-Control: no-store, no-cache, must-revalidate\r\n"
          << "Content-Length: " << body.size() << "\r\n"
          << "Connection: close\r\n\r\n"
          << body;

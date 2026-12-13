@@ -16,6 +16,16 @@ struct PhoneSummary {
     uint32_t width = 0;
     uint32_t height = 0;
     uint32_t fps = 0;
+    std::string resolution = "1080p";
+    std::string facing = "back";
+    bool torch = false;
+    bool mic = true;
+    double zoom = 1.0;
+    double maxZoom = 4.0;
+    int exposure = 0;
+    int minExposure = -4;
+    int maxExposure = 4;
+    bool dim = false;
     bool connected = false;
 };
 

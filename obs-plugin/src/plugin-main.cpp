@@ -13,6 +13,13 @@ struct PhoneCamSource {
     obs_source_t* source = nullptr;
     std::string targetPhoneId = "auto";
     bool mirror = false;
+    obs_hotkey_id hkZoomIn = OBS_INVALID_HOTKEY_ID;
+    obs_hotkey_id hkZoomOut = OBS_INVALID_HOTKEY_ID;
+    obs_hotkey_id hkTorch = OBS_INVALID_HOTKEY_ID;
+    obs_hotkey_id hkFocus = OBS_INVALID_HOTKEY_ID;
+    obs_hotkey_id hkSwitch = OBS_INVALID_HOTKEY_ID;
+    obs_hotkey_id hkMic = OBS_INVALID_HOTKEY_ID;
+    obs_hotkey_id hkDim = OBS_INVALID_HOTKEY_ID;
 };
 
 static const char* phone_cam_get_name(void* unused) {
@@ -28,17 +35,47 @@ static void phone_cam_update(void* data, obs_data_t* settings) {
     PhoneHub::Instance().UpdateSource(ctx->source, ctx->targetPhoneId, ctx->mirror);
 }
 
+static void hk_action(void* data, obs_hotkey_id, obs_hotkey_t*, bool pressed, const char* action) {
+    if (!pressed) return;
+    auto* ctx = static_cast<PhoneCamSource*>(data);
+    std::string cmd = std::string("{\"action\":\"") + action + "\",\"value\":true}";
+    PhoneHub::Instance().SendControlCommand(ctx->targetPhoneId, cmd);
+}
+
 static void* phone_cam_create(obs_data_t* settings, obs_source_t* source) {
     auto* ctx = new PhoneCamSource();
     ctx->source = source;
     obs_source_set_async_unbuffered(source, true);
     PhoneHub::Instance().RegisterSource(source, "auto", false);
     phone_cam_update(ctx, settings);
+
+    ctx->hkZoomIn = obs_hotkey_register_source(source, "phone_cam_zoom_in", "Zoom In (+)",
+        [](void* d, obs_hotkey_id id, obs_hotkey_t* hk, bool p) { hk_action(d, id, hk, p, "zoom_in"); }, ctx);
+    ctx->hkZoomOut = obs_hotkey_register_source(source, "phone_cam_zoom_out", "Zoom Out (-)",
+        [](void* d, obs_hotkey_id id, obs_hotkey_t* hk, bool p) { hk_action(d, id, hk, p, "zoom_out"); }, ctx);
+    ctx->hkTorch = obs_hotkey_register_source(source, "phone_cam_torch", "Toggle Flash",
+        [](void* d, obs_hotkey_id id, obs_hotkey_t* hk, bool p) { hk_action(d, id, hk, p, "toggle_torch"); }, ctx);
+    ctx->hkFocus = obs_hotkey_register_source(source, "phone_cam_focus", "Auto Focus",
+        [](void* d, obs_hotkey_id id, obs_hotkey_t* hk, bool p) { hk_action(d, id, hk, p, "auto_focus"); }, ctx);
+    ctx->hkSwitch = obs_hotkey_register_source(source, "phone_cam_switch", "Switch Camera",
+        [](void* d, obs_hotkey_id id, obs_hotkey_t* hk, bool p) { hk_action(d, id, hk, p, "switch_camera"); }, ctx);
+    ctx->hkMic = obs_hotkey_register_source(source, "phone_cam_mic", "Toggle Microphone",
+        [](void* d, obs_hotkey_id id, obs_hotkey_t* hk, bool p) { hk_action(d, id, hk, p, "toggle_mic"); }, ctx);
+    ctx->hkDim = obs_hotkey_register_source(source, "phone_cam_dim", "Toggle Dim Screen",
+        [](void* d, obs_hotkey_id id, obs_hotkey_t* hk, bool p) { hk_action(d, id, hk, p, "toggle_dim"); }, ctx);
+
     return ctx;
 }
 
 static void phone_cam_destroy(void* data) {
     auto* ctx = static_cast<PhoneCamSource*>(data);
+    if (ctx->hkZoomIn != OBS_INVALID_HOTKEY_ID) obs_hotkey_unregister(ctx->hkZoomIn);
+    if (ctx->hkZoomOut != OBS_INVALID_HOTKEY_ID) obs_hotkey_unregister(ctx->hkZoomOut);
+    if (ctx->hkTorch != OBS_INVALID_HOTKEY_ID) obs_hotkey_unregister(ctx->hkTorch);
+    if (ctx->hkFocus != OBS_INVALID_HOTKEY_ID) obs_hotkey_unregister(ctx->hkFocus);
+    if (ctx->hkSwitch != OBS_INVALID_HOTKEY_ID) obs_hotkey_unregister(ctx->hkSwitch);
+    if (ctx->hkMic != OBS_INVALID_HOTKEY_ID) obs_hotkey_unregister(ctx->hkMic);
+    if (ctx->hkDim != OBS_INVALID_HOTKEY_ID) obs_hotkey_unregister(ctx->hkDim);
     PhoneHub::Instance().UnregisterSource(ctx->source);
     delete ctx;
 }
@@ -97,6 +134,18 @@ static bool on_btn_dim(obs_properties_t*, obs_property_t*, void* data) {
 static bool on_btn_autofocus(obs_properties_t*, obs_property_t*, void* data) {
     auto* ctx = static_cast<PhoneCamSource*>(data);
     PhoneHub::Instance().SendControlCommand(ctx->targetPhoneId, "{\"action\":\"auto_focus\",\"value\":true}");
+    return false;
+}
+
+static bool on_btn_zoom_in(obs_properties_t*, obs_property_t*, void* data) {
+    auto* ctx = static_cast<PhoneCamSource*>(data);
+    PhoneHub::Instance().SendControlCommand(ctx->targetPhoneId, "{\"action\":\"zoom_in\",\"value\":true}");
+    return false;
+}
+
+static bool on_btn_zoom_out(obs_properties_t*, obs_property_t*, void* data) {
+    auto* ctx = static_cast<PhoneCamSource*>(data);
+    PhoneHub::Instance().SendControlCommand(ctx->targetPhoneId, "{\"action\":\"zoom_out\",\"value\":true}");
     return false;
 }
 
@@ -191,6 +240,8 @@ static obs_properties_t* phone_cam_get_properties(void* data) {
     );
     obs_property_set_modified_callback2(expProp, on_exposure_changed, ctx);
 
+    obs_properties_add_button(lensGroup, "btn_zoom_in", "🔍+ زوم این / Zoom In", on_btn_zoom_in);
+    obs_properties_add_button(lensGroup, "btn_zoom_out", "🔍- زوم اوت / Zoom Out", on_btn_zoom_out);
     obs_properties_add_button(lensGroup, "btn_switch", "🔄 تغییر دوربین جلو و عقب / Switch Camera", on_btn_switch_cam);
     obs_properties_add_button(lensGroup, "btn_torch", "🔦 روشن/خاموش فلاش / Toggle Flash", on_btn_torch);
     obs_properties_add_button(lensGroup, "btn_focus", "🎯 فوکوس خودکار / Auto Focus", on_btn_autofocus);

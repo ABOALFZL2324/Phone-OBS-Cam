@@ -27,6 +27,7 @@ class ObsStreamClient(
         private const val PKT_VIDEO_H264: Byte = 2
         private const val PKT_AUDIO_PCM: Byte = 3
         private const val PKT_CONTROL_JSON: Byte = 4
+        private const val PKT_STATE_UPDATE: Byte = 6
         private const val DISCOVERY_PORT = 8767
     }
 
@@ -129,6 +130,14 @@ class ObsStreamClient(
                 disconnectInternal(e.localizedMessage ?: "Connection failed")
             }
         }.start()
+    }
+
+    fun sendStateUpdate(stateJson: JSONObject) {
+        if (!connected.get()) return
+        try {
+            sendPacket(PKT_STATE_UPDATE, stateJson.toString().toByteArray(Charsets.UTF_8))
+        } catch (_: Exception) {
+        }
     }
 
     fun sendVideoFrame(timestampUs: Long, h264Data: ByteArray) {

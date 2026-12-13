@@ -23,6 +23,7 @@ import androidx.core.view.WindowInsetsControllerCompat
 import com.journeyapps.barcodescanner.ScanContract
 import com.journeyapps.barcodescanner.ScanOptions
 import com.phoneobscam.app.databinding.ActivityMainBinding
+import org.json.JSONObject
 import java.util.Locale
 import java.util.UUID
 
@@ -85,7 +86,10 @@ class MainActivity : AppCompatActivity(), ObsStreamClient.Listener {
             context = this,
             previewSurfaceView = binding.previewSurface,
             streamClient = streamClient,
-            onStateUpdated = { runOnUiThread { applyLocalizedUi() } }
+            onStateUpdated = {
+                runOnUiThread { applyLocalizedUi() }
+                sendCurrentState()
+            }
         )
 
         setupClicks()
@@ -269,12 +273,33 @@ class MainActivity : AppCompatActivity(), ObsStreamClient.Listener {
         }
     }
 
+    private fun sendCurrentState() {
+        if (!streamClient.isConnected()) return
+        val state = JSONObject().apply {
+            put("width", camStreamer.videoWidth)
+            put("height", camStreamer.videoHeight)
+            put("fps", camStreamer.fps)
+            put("resolution", camStreamer.resolution)
+            put("facing", if (camStreamer.facingBack) "back" else "front")
+            put("torch", camStreamer.torchEnabled)
+            put("mic", camStreamer.micEnabled)
+            put("zoom", camStreamer.zoomRatio.toDouble())
+            put("maxZoom", camStreamer.maxZoomRatio.toDouble())
+            put("exposure", camStreamer.exposureIndex)
+            put("minExposure", camStreamer.minExposure)
+            put("maxExposure", camStreamer.maxExposure)
+            put("dim", dimEnabled)
+        }
+        streamClient.sendStateUpdate(state)
+    }
+
     private fun setDimMode(enabled: Boolean) {
         dimEnabled = enabled
         binding.dimOverlay.visibility = if (enabled) View.VISIBLE else View.GONE
         val params = window.attributes
         params.screenBrightness = if (enabled) 0.01f else WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE
         window.attributes = params
+        sendCurrentState()
     }
 
     private fun applyLocalizedUi() {
@@ -335,6 +360,7 @@ class MainActivity : AppCompatActivity(), ObsStreamClient.Listener {
         runOnUiThread {
             updateStreamMode(true)
             camStreamer.start()
+            sendCurrentState()
         }
     }
 
@@ -370,6 +396,8 @@ class MainActivity : AppCompatActivity(), ObsStreamClient.Listener {
                 "set_resolution" -> (value as? String)?.let { camStreamer.setResolution(it) }
                 "set_fps" -> (value as? Number)?.let { camStreamer.setFps(it.toInt()) }
                 "set_zoom" -> (value as? Number)?.let { camStreamer.setZoom(it.toFloat()) }
+                "zoom_in" -> camStreamer.setZoom(camStreamer.zoomRatio + 0.3f)
+                "zoom_out" -> camStreamer.setZoom(camStreamer.zoomRatio - 0.3f)
                 "set_exposure" -> (value as? Number)?.let { camStreamer.setExposure(it.toInt()) }
             }
         }
